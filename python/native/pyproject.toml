@@ -17,7 +17,9 @@ Documentation = "https://robin-sparkless.readthedocs.io/"
 Repository = "https://github.com/eddiethedean/robin-sparkless"
 
 [build-system]
-requires = ["maturin>=1.4,<2"]
+# The backend adds [patch.crates-io] sources before pruning Cargo.lock.
+# Maturin 1.17.3 prunes it first and fails on the missing vendor paths.
+requires = ["maturin==1.13.3"]
 build-backend = "_sparkless_build"
 backend-path = ["."]
 
