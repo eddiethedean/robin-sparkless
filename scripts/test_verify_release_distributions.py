@@ -68,6 +68,19 @@ class VerifyReleaseDistributionsTest(unittest.TestCase):
         )
         self.assertEqual(len(files), 2)
 
+    def test_accepts_reordered_manylinux_platforms(self):
+        self.make_wheel(
+            "sparkless-4.16.0-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        )
+        verify_distributions(
+            self.directory,
+            "sparkless",
+            "4.16.0",
+            1,
+            0,
+            platforms={"manylinux2014_x86_64.manylinux_2_17_x86_64"},
+        )
+
     def test_accepts_canonical_manylinux2014_dual_platform_tag(self):
         self.make_wheel(
             "sparkless-4.18.0-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",

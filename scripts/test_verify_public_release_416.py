@@ -62,6 +62,16 @@ class VerifyPublicRelease416Test(unittest.TestCase):
             release_metadata("sparkless-native", "4.18.0"), "sparkless-native", "4.18.0"
         )
 
+    def test_accepts_reordered_manylinux_tags_on_pypi(self):
+        project, version = "sparkless-native", "4.20.1"
+        data = release_metadata(project, version)
+        for entry in data["urls"]:
+            entry["filename"] = entry["filename"].replace(
+                "manylinux2014_x86_64.manylinux_2_17_x86_64",
+                "manylinux_2_17_x86_64.manylinux2014_x86_64",
+            )
+        validate_pypi_release(data, project, version)
+
     def test_hosted_verification_before_and_after_local_macos_upload(self):
         project, version = "sparkless-native", "4.20.1"
         data = release_metadata(project, version)

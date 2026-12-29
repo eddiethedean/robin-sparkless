@@ -126,3 +126,8 @@ def macos_wheel_names(project: str, version: str) -> set[str]:
         if spec.project == project
         for platform in spec.platforms
     }
+
+
+def platform_key(tag: str) -> str:
+    """Compare compressed wheel tags independently of the build tool's ordering."""
+    return ".".join(sorted(tag.split(".")))

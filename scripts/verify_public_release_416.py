@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from release_inventory import macos_wheel_names
+from release_inventory import macos_wheel_names, platform_key
 
 VERSION = "4.16.0"
 PYPI_PLATFORMS = {
@@ -242,13 +242,13 @@ def validate_pypi_release(
             fields = filename[:-4].split("-")
             if len(fields) != 5:
                 raise ValueError("{} is not a valid wheel filename".format(filename))
-            wheel_platforms.add(fields[-1])
+            wheel_platforms.add(platform_key(fields[-1]))
         elif filename.endswith(".tar.gz"):
             sdist_count += 1
         else:
             raise ValueError("unexpected PyPI distribution: {}".format(filename))
 
-    if wheel_platforms != expected_platforms:
+    if wheel_platforms != {platform_key(p) for p in expected_platforms}:
         raise ValueError(
             "{} wheel platforms differ: expected {}, found {}".format(
                 project, sorted(expected_platforms), sorted(wheel_platforms)
