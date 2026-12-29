@@ -497,23 +497,20 @@ fn cast_impl(
         return Ok(Column::from_expr(expr.alias(&base_name), Some(base_name)));
     }
     if dtype == DataType::Int32 || dtype == DataType::Int64 || dtype == DataType::Int16 {
-        // Preserve the Cast node for aggregate naming (#1255, #332). Narrowing
-        // scalar expressions need the same overflow policy as plain columns.
         let input = column.expr();
-        let plain = matches!(input, Expr::Column(_));
-        if !plain
-            && (dtype == DataType::Int64
-                || input
-                    .into_iter()
-                    .any(|node| matches!(node, Expr::Agg(_) | Expr::Len)))
+        let expr = integer_cast_expr(input.clone(), dtype.clone(), try_cast);
+        let expr = if matches!(input, Expr::Column(_)) {
+            expr.alias(&base_name)
+        } else if input
+            .into_iter()
+            .any(|node| matches!(node, Expr::Agg(_) | Expr::Len))
         {
-            return Ok(Column::from_expr(
-                input.clone().strict_cast(dtype),
-                Some(base_name),
-            ));
-        }
-        let expr = integer_cast_expr(input.clone(), dtype, try_cast);
-        let expr = if plain { expr.alias(&base_name) } else { expr };
+            // Keep the target type visible to aggregate naming (#1255, #332).
+            // The inner expression has already applied the cast policy.
+            expr.cast(dtype)
+        } else {
+            expr
+        };
         return Ok(Column::from_expr(expr, Some(base_name)));
     }
     if dtype == DataType::Float64 {

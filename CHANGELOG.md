@@ -14,6 +14,11 @@ Review the [compatibility policy](docs/SUPPORT.md) before upgrading across relea
 - Python DataFrame integer arithmetic preserves the declared width. Overflow and
   narrowing integer casts raise in ANSI mode and wrap when ANSI is disabled.
   Remainder by zero raises in ANSI mode and returns null otherwise ([#1751](https://github.com/eddiethedean/robin-sparkless/issues/1751)).
+- SQL integer arithmetic, negation, absolute value, and casts from strings and
+  floating-point values respect ANSI mode. Division propagates null dividends.
+  `pmod` broadcasts literal divisors and preserves integer results.
+- Ordered window counts evaluate cast literals and computed expressions for
+  each row, including bounded ROWS and RANGE frames ([#1680](https://github.com/eddiethedean/robin-sparkless/issues/1680)).
 
 ### Documentation
 

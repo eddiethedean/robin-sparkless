@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Apply string-to-int cast. Handles string columns: empty/invalid -> null (Spark parity); passes through int columns; others error (strict) or null.
+/// Cast to a signed integer under ANSI, legacy, or TRY_CAST semantics.
 pub fn apply_string_to_int(
     column: Column,
     strict: bool,
@@ -17,59 +17,26 @@ pub fn apply_string_to_int(
             Series::new_null(name.clone(), series.len()).cast(&target)?
         }
         DataType::String => {
-            let ca = series.str().map_err(|e| compute_err("string to int", e))?;
-            let mut results: Vec<Option<i64>> = Vec::with_capacity(ca.len());
-            for opt_s in ca.into_iter() {
-                let v = opt_s.and_then(parse_str_to_int);
-                if strict {
-                    if let Some(s) = opt_s {
-                        if v.is_none_or(|n| target == DataType::Int16 && i16::try_from(n).is_err())
-                        {
-                            return Err(PolarsError::ComputeError(
-                                format!(
-                                    "conversion from `str` to `{}` failed in column '{}' for value \"{s}\"",
-                                    target,
-                                    name.as_str()
-                                )
-                                .into(),
-                            ));
-                        }
-                    }
+            let values = series.str()?.into_iter().map(|value| {
+                let Some(text) = value else { return Ok(None); };
+                let parsed = if strict || try_cast {
+                    text.trim().parse::<i64>().ok()
+                } else {
+                    parse_str_to_int(text)
+                }.filter(|&n| match target {
+                    DataType::Int16 => i16::try_from(n).is_ok(),
+                    DataType::Int32 => i32::try_from(n).is_ok(),
+                    _ => true,
+                });
+                if strict && parsed.is_none() {
+                    polars_bail!(ComputeError: "[CAST_INVALID_INPUT] conversion from `str` to `{}` failed in column '{}' for value {:?}", target, name, text);
                 }
-                results.push(v);
-            }
-            match &target {
-                DataType::Int16 => {
-                    let vals: Vec<Option<i16>> = results
-                        .into_iter()
-                        .map(|o| o.and_then(|n| i16::try_from(n).ok()))
-                        .collect();
-                    Int16Chunked::from_iter_options(name.as_str().into(), vals.into_iter())
-                        .into_series()
-                }
-                DataType::Int32 => {
-                    let vals: Vec<Option<i32>> = results
-                        .into_iter()
-                        .map(|o| {
-                            o.and_then(|n| {
-                                (n >= i64::from(i32::MIN) && n <= i64::from(i32::MAX))
-                                    .then_some(n as i32)
-                            })
-                        })
-                        .collect();
-                    let chunked =
-                        Int32Chunked::from_iter_options(name.as_str().into(), vals.into_iter());
-                    chunked.into_series()
-                }
-                DataType::Int64 => {
-                    let chunked =
-                        Int64Chunked::from_iter_options(name.as_str().into(), results.into_iter());
-                    chunked.into_series()
-                }
-                _ => unreachable!("target is Int16, Int32, or Int64"),
-            }
+                Ok(parsed)
+            }).collect::<PolarsResult<Int64Chunked>>()?;
+            values.into_series().cast(&target)?
         }
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+        DataType::Boolean => series.cast(&target)?,
+        dtype if dtype.is_signed_integer() || dtype.is_unsigned_integer() => {
             use polars::chunked_array::cast::CastOptions;
             if try_cast {
                 series.cast(&target)?
@@ -83,107 +50,33 @@ pub fn apply_string_to_int(
         }
         DataType::Decimal(_, _) => cast_decimal_to_integer(&series, &target, strict, try_cast)?,
         DataType::Float32 | DataType::Float64 => {
-            // #649: f64/f32 -> i32/i64 with truncation; NaN/inf -> null (try_cast) or error (cast).
             let casted = series.cast(&DataType::Float64)?;
-            let ca = casted.f64()?;
-            let vals_f64: Vec<Option<f64>> = ca.into_iter().collect();
-            let mut results: Vec<Option<i64>> = Vec::with_capacity(vals_f64.len());
-            for opt_v in vals_f64 {
-                let v: Option<i64> = match opt_v {
-                    None => None,
-                    Some(f) => {
-                        if f.is_nan() || f.is_infinite() {
-                            if strict {
-                                return Err(PolarsError::ComputeError(
-                                    format!(
-                                        "casting from {} to {} failed for value {} (NaN/inf)",
-                                        series.dtype(),
-                                        target,
-                                        f
-                                    )
-                                    .into(),
-                                ));
-                            }
-                            None
-                        } else {
-                            let truncated = f.trunc();
-                            if target == DataType::Int16
-                                && (truncated < f64::from(i16::MIN)
-                                    || truncated > f64::from(i16::MAX))
-                            {
-                                if strict {
-                                    return Err(PolarsError::ComputeError(
-                                        format!(
-                                            "casting from {} to {} overflow for value {}",
-                                            series.dtype(),
-                                            target,
-                                            f
-                                        )
-                                        .into(),
-                                    ));
-                                }
-                                results.push(None);
-                                continue;
-                            }
-                            let n = truncated as i64;
-                            if target == DataType::Int32
-                                && (n < i64::from(i32::MIN) || n > i64::from(i32::MAX))
-                            {
-                                if strict {
-                                    return Err(PolarsError::ComputeError(
-                                        format!(
-                                            "casting from {} to {} overflow for value {}",
-                                            series.dtype(),
-                                            target,
-                                            f
-                                        )
-                                        .into(),
-                                    ));
-                                }
-                                None
-                            } else {
-                                Some(n)
-                            }
-                        }
-                    }
+            let values = casted.f64()?.into_iter().map(|value| {
+                let Some(f) = value else { return Ok(None); };
+                // Legacy JVM casts saturate to INT or BIGINT (NaN becomes
+                // zero), then narrow the INT to SMALLINT if requested.
+                if !strict && !try_cast {
+                    return Ok(Some(match target {
+                        DataType::Int16 => i64::from(f as i32 as i16),
+                        DataType::Int32 => i64::from(f as i32),
+                        _ => f as i64,
+                    }));
+                }
+                let n = f.trunc();
+                let fits = match target {
+                    DataType::Int16 => (f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&n),
+                    DataType::Int32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n),
+                    // i64::MAX rounds up to 2^63 in f64, an exclusive limit.
+                    _ => (i64::MIN as f64..-(i64::MIN as f64)).contains(&n),
                 };
-                results.push(v);
-            }
-            let out_series = match &target {
-                DataType::Int16 => {
-                    let vals: Vec<Option<i16>> = results
-                        .into_iter()
-                        .map(|o| o.and_then(|n| i16::try_from(n).ok()))
-                        .collect();
-                    Int16Chunked::from_iter_options(name.as_str().into(), vals.into_iter())
-                        .into_series()
+                if strict && !fits {
+                    polars_bail!(ComputeError: "[CAST_OVERFLOW] casting from {} to {} overflow for value {}", series.dtype(), target, f);
                 }
-                DataType::Int32 => {
-                    let vals: Vec<Option<i32>> = results
-                        .into_iter()
-                        .map(|o| {
-                            o.and_then(|n| {
-                                (n >= i64::from(i32::MIN) && n <= i64::from(i32::MAX))
-                                    .then_some(n as i32)
-                            })
-                        })
-                        .collect();
-                    Int32Chunked::from_iter_options(name.as_str().into(), vals.into_iter())
-                        .into_series()
-                }
-                DataType::Int64 => {
-                    Int64Chunked::from_iter_options(name.as_str().into(), results.into_iter())
-                        .into_series()
-                }
-                _ => unreachable!("target is Int16, Int32, or Int64"),
-            };
-            out_series
+                Ok(fits.then_some(n as i64))
+            }).collect::<PolarsResult<Int64Chunked>>()?;
+            values.into_series().cast(&target)?
         }
         _ => {
-            // For other dtypes, when `strict` is true, keep existing error behavior.
-            // When `strict` is false (used by the int/long cast path), fall back to a
-            // regular cast so engine-generated numeric expressions (e.g. row_number(),
-            // rank(), dense_rank()) can be cast to int/long instead of producing all-null.
             if strict {
                 return Err(PolarsError::ComputeError(
                     format!(

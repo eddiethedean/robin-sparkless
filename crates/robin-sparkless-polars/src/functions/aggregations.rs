@@ -238,11 +238,18 @@ pub(crate) fn bind_runtime_config(expr: Expr, schema: &Schema) -> PolarsResult<E
                 let dtype = expr.to_field(schema)?.dtype().clone();
                 return Ok(integer_cast_expr(input[0].clone(), dtype, false));
             }
-            if fmt_str.as_str() == "pyspark_mod" && input.len() == 2 {
+            if fmt_str.as_str() == "unary_overflow_guard" && input.len() == 1 {
+                return Ok(crate::column::unary_overflow_guard(
+                    input[0].clone(),
+                    ansi_enabled,
+                ));
+            }
+            if matches!(fmt_str.as_str(), "pyspark_mod" | "pyspark_pmod") && input.len() == 2 {
                 return Ok(crate::column::pyspark_mod_expr(
                     input[0].clone(),
                     input[1].clone(),
                     ansi_enabled,
+                    fmt_str.as_str() == "pyspark_pmod",
                 ));
             }
             if let Some(op) =

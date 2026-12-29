@@ -159,22 +159,32 @@ pub(crate) fn apply_pyspark_divide_with_precision_loss(
 
 /// PySpark-style modulo with string/number coercion for Python Column operators.
 pub fn apply_pyspark_mod(columns: &mut [Column]) -> PolarsResult<Option<Column>> {
-    apply_pyspark_mod_with_ansi(columns, crate::udf_context::get_thread_ansi_enabled())
+    apply_pyspark_mod_with_ansi(
+        columns,
+        crate::udf_context::get_thread_ansi_enabled(),
+        false,
+    )
+}
+
+/// Positive modulus with Spark's signed-divisor semantics.
+pub fn apply_pmod(columns: &mut [Column]) -> PolarsResult<Option<Column>> {
+    apply_pyspark_mod_with_ansi(columns, crate::udf_context::get_thread_ansi_enabled(), true)
 }
 
 pub(crate) fn apply_pyspark_mod_with_ansi(
     columns: &mut [Column],
     ansi_enabled: bool,
+    positive: bool,
 ) -> PolarsResult<Option<Column>> {
     fn remainder<T: num_traits::Zero>(
         pair: (Option<T>, Option<T>),
         ansi_enabled: bool,
-        rem: fn(T, T) -> T,
+        rem: impl FnOnce(T, T) -> T,
     ) -> PolarsResult<Option<T>> {
         match pair {
             (Some(_), Some(b)) if b.is_zero() => {
                 if ansi_enabled {
-                    polars_bail!(ComputeError: "[DIVIDE_BY_ZERO] remainder by zero");
+                    polars_bail!(ComputeError: "[REMAINDER_BY_ZERO] remainder by zero");
                 }
                 Ok(None)
             }
@@ -198,7 +208,12 @@ pub(crate) fn apply_pyspark_mod_with_ansi(
             .i64()?
             .into_iter()
             .zip(b.i64()?)
-            .map(|pair| remainder(pair, ansi_enabled, i64::wrapping_rem))
+            .map(|pair| {
+                remainder(pair, ansi_enabled, |a, b| {
+                    let r = a.wrapping_rem(b);
+                    if positive && r < 0 && b > 0 { r + b } else { r }
+                })
+            })
             .collect::<PolarsResult<Int64Chunked>>()?;
         values.into_series().cast(&dtype)?
     } else {
@@ -206,7 +221,12 @@ pub(crate) fn apply_pyspark_mod_with_ansi(
         let b = series_to_f64_pyspark(&b, "pyspark_mod")?;
         a.into_iter()
             .zip(&b)
-            .map(|pair| remainder(pair, ansi_enabled, |a, b| a % b))
+            .map(|pair| {
+                remainder(pair, ansi_enabled, |a, b| {
+                    let r = a % b;
+                    if positive && r < 0.0 { (r + b) % b } else { r }
+                })
+            })
             .collect::<PolarsResult<Float64Chunked>>()?
             .into_series()
     };
@@ -498,8 +518,8 @@ pub(crate) fn apply_ansi_divide_with_precision_loss(
     let b_s = std::mem::take(&mut columns[1]).take_materialized_series();
     let (a_s, b_s) = broadcast_binary_inputs(a_s, b_s, "ansi_divide")?;
     let (ca_a, ca_b) = binary_series_f64(&a_s, &b_s, "ansi_divide")?;
-    for ob in ca_b.iter().flatten() {
-        if ob == 0.0 {
+    for (a, b) in ca_a.iter().zip(&ca_b) {
+        if a.is_some() && b == Some(0.0) {
             return Err(PolarsError::ComputeError(
                 "[DIVIDE_BY_ZERO] division by zero. Use 'try_divide' to tolerate divide-by-zero and return NULL instead. If necessary set spark.sql.ansi.enabled to \"false\" to bypass this error.".into(),
             ));

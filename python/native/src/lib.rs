@@ -425,6 +425,7 @@ fn to_py_err_msg(msg: &str) -> PyErr {
     if msg.contains("[ARITHMETIC_OVERFLOW]")
         || msg.contains("[CAST_OVERFLOW]")
         || msg.contains("[DIVIDE_BY_ZERO]")
+        || msg.contains("[REMAINDER_BY_ZERO]")
         || msg.contains("divide by zero")
         || msg.contains("Division by zero")
     {

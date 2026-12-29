@@ -543,7 +543,7 @@ pub(super) fn pyspark_binary_arith(
 
 /// Keep integer and decimal Column arithmetic out of the Float64 coercion path.
 /// Returns `None` for inputs that should use the regular Float64 coercion path.
-pub(super) fn pyspark_exact_binary_arith(
+pub(crate) fn pyspark_exact_binary_arith(
     columns: &mut [Column],
     ctx: &str,
     op: crate::decimal_arithmetic::BinaryOp,

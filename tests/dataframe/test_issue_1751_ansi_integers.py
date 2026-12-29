@@ -28,7 +28,7 @@ def integers(spark):
 @pytest.mark.parametrize(
     ("expression", "error", "wrapped"),
     [
-        (lambda: F.col("a") % F.lit(0), "DIVIDE_BY_ZERO", None),
+        (lambda: F.col("a") % F.lit(0), "REMAINDER_BY_ZERO", None),
         (lambda: F.col("big") + F.col("a"), "ARITHMETIC_OVERFLOW", -2147483642),
         (lambda: -2 - F.col("big"), "ARITHMETIC_OVERFLOW", 2147483647),
         (lambda: F.col("big") * F.lit(2), "ARITHMETIC_OVERFLOW", -2),
@@ -80,7 +80,7 @@ def test_remainder_uses_plan_ansi_setting(spark, integers):
     expr = (F.col("a") % 0.0).alias("value")
     legacy = integers.select(expr)
     spark.conf.set("spark.sql.ansi.enabled", "true")
-    with pytest.raises(ArithmeticError, match="DIVIDE_BY_ZERO"):
+    with pytest.raises(ArithmeticError, match="REMAINDER_BY_ZERO"):
         integers.select(expr).collect()
     assert [row.value for row in legacy.collect()] == [None, None]
 
@@ -107,3 +107,140 @@ def test_long_overflow_and_remainder_boundaries(spark):
         df.select(expr).collect()
     rem = df.select((df.minimum % df.divisor).alias("value"))
     assert [row.value for row in rem.collect()] == [0, None]
+
+
+@pytest.mark.parametrize("dtype,bits", [("int", 32), ("long", 64)])
+@pytest.mark.parametrize("operation", [F.abs, lambda col: -col], ids=["abs", "negate"])
+def test_minimum_signed_value(spark, dtype, bits, operation):
+    minimum = -(1 << (bits - 1))
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    df = spark.createDataFrame([(minimum,), (None,)], f"x {dtype}")
+    expr = operation(df.x).alias("n")
+    assert [r.n for r in df.select(expr).collect()] == [minimum, None]
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    with pytest.raises(ArithmeticError, match="ARITHMETIC_OVERFLOW"):
+        df.select(expr).collect()
+
+
+def test_pmod_broadcast_sign_and_null_dividend(spark):
+    df = spark.createDataFrame([(-7, -2), (7, 2), (None, 0)], "a int, b int")
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    zero = F.pmod(df.a, F.lit(0)).alias("zero")
+    assert [r.zero for r in df.select(zero).collect()] == [None] * 3
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    with pytest.raises(ArithmeticError, match="REMAINDER_BY_ZERO"):
+        df.select(zero).collect()
+    out = df.select(
+        F.pmod(df.a, df.b).alias("signed"),
+        F.pmod(df.a, F.lit(2)).alias("positive"),
+        (df.a / df.b).alias("quotient"),
+        (df.a % df.b).alias("rem"),
+    )
+    assert out.schema["positive"].dataType.simpleString() == "int"
+    assert [(r.signed, r.positive, r.quotient, r.rem) for r in out.collect()] == [
+        (-1, 1, 3.5, -1),
+        (1, 1, 3.5, 1),
+        (None, None, None, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text,dtype,legacy",
+    [
+        ("2147483648", "int", None),
+        ("1.5", "int", 1),
+        ("9223372036854775807.9", "long", 2**63 - 1),
+        ("9223372036854775808", "long", None),
+        ("-9223372036854775809", "long", None),
+    ],
+)
+def test_string_integer_cast_modes(spark, text, dtype, legacy):
+    df = spark.createDataFrame([(text,)], "s string")
+    for ansi in ["false", "true"]:
+        spark.conf.set("spark.sql.ansi.enabled", ansi)
+        assert df.select(F.try_cast(df.s, dtype).alias("n")).first().n is None
+        assert spark.sql("SELECT try_cast('bad' AS BIGINT) AS n").first().n is None
+        if ansi == "true":
+            with pytest.raises(ValueError, match="CAST_INVALID_INPUT"):
+                df.select(df.s.cast(dtype)).collect()
+        else:
+            assert df.select(df.s.cast(dtype).alias("n")).first().n == legacy
+
+
+@pytest.mark.parametrize(
+    "dtype,limit,legacy",
+    [
+        ("short", 32768, [-32768, 32767, 0, -1, 0]),
+        ("int", 2**31, [2**31 - 1, -(2**31), 0, 2**31 - 1, -(2**31)]),
+        ("long", 2**63, [2**63 - 1, -(2**63), 0, 2**63 - 1, -(2**63)]),
+    ],
+)
+def test_floating_point_integer_cast_modes(spark, dtype, limit, legacy):
+    inputs = [
+        float(limit),
+        float(-2 * limit if dtype == "long" else -limit - 1),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ]
+    df = spark.createDataFrame([(x,) for x in inputs], "x double")
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    expr = df.x.cast(dtype).alias("n")
+    assert [r.n for r in df.select(expr).collect()] == legacy
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    with pytest.raises(ArithmeticError, match="CAST_OVERFLOW"):
+        df.select(expr).collect()
+    assert all(
+        r.n is None for r in df.select(F.try_cast(df.x, dtype).alias("n")).collect()
+    )
+
+
+@pytest.mark.parametrize(
+    "sql,legacy,error",
+    [
+        ("2147483647 + 1", -(2**31), "ARITHMETIC_OVERFLOW"),
+        ("-2147483648 - 1", 2**31 - 1, "ARITHMETIC_OVERFLOW"),
+        ("-9223372036854775808 - 1", 2**63 - 1, "ARITHMETIC_OVERFLOW"),
+        ("2147483647 * 2", -2, "ARITHMETIC_OVERFLOW"),
+        ("-cast(-2147483648 as int)", -(2**31), "ARITHMETIC_OVERFLOW"),
+        ("abs(cast(-2147483648 as int))", -(2**31), "ARITHMETIC_OVERFLOW"),
+        ("7 / 0", None, "DIVIDE_BY_ZERO"),
+        ("7 % 0", None, "REMAINDER_BY_ZERO"),
+        ("mod(7, 0)", None, "REMAINDER_BY_ZERO"),
+        ("pmod(7, 0)", None, "REMAINDER_BY_ZERO"),
+    ],
+)
+def test_sql_arithmetic_modes(spark, sql, legacy, error):
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    assert spark.sql(f"SELECT {sql} AS n").first().n == legacy
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    with pytest.raises(ArithmeticError, match=error):
+        spark.sql(f"SELECT {sql} AS n").collect()
+
+
+def test_sql_arithmetic_skips_inactive_branches(spark):
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    df = spark.createDataFrame([(-(2**31), 0), (-7, 3)], "a int, b int")
+    df.createOrReplaceTempView("ansi_arithmetic_1751")
+    try:
+        for op, expected in [("a % b", -1), ("pmod(a,b)", 2), ("abs(a)", 7), ("-a", 7)]:
+            rows = spark.sql(
+                f"SELECT CASE WHEN b = 0 THEN 0 ELSE {op} END AS n "
+                "FROM ansi_arithmetic_1751"
+            ).collect()
+            assert sorted(r.n for r in rows) == sorted([0, expected])
+    finally:
+        spark.catalog.dropTempView("ansi_arithmetic_1751")
+
+
+def test_aggregate_cast_respects_ansi_and_preserves_names(spark):
+    df = spark.createDataFrame([(1, 3000000000)], "g int, x long")
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    result = df.groupBy("g").agg(F.sum("x").cast("int"))
+    assert result.columns == ["g", "CAST(sum(x) AS INT)"]
+    assert result.first()[1] == -1294967296
+    spark.conf.set("spark.sql.ansi.enabled", "true")
+    with pytest.raises(ArithmeticError, match="CAST_OVERFLOW"):
+        df.groupBy("g").agg(F.sum("x").cast("int")).collect()
+    safe = df.groupBy("g").agg(F.try_cast(F.max("x"), "int").alias("safe"))
+    assert safe.first().safe is None

@@ -95,20 +95,76 @@ pub(crate) fn pyspark_integer_type(left: &DataType, right: &DataType) -> Option<
     common.is_signed_integer().then_some(common)
 }
 
-pub(crate) fn pyspark_mod_expr(left: Expr, right: Expr, ansi_enabled: bool) -> Expr {
-    let mut expr = left.map_many(
-        move |cols| expect_col(crate::udfs::apply_pyspark_mod_with_ansi(cols, ansi_enabled)),
+pub(crate) fn pyspark_mod_expr(
+    left: Expr,
+    right: Expr,
+    ansi_enabled: bool,
+    positive: bool,
+) -> Expr {
+    let mut expr = remainder_expr(left, right, ansi_enabled, positive);
+    if let Expr::AnonymousFunction { fmt_str, .. } = &mut expr {
+        **fmt_str = if positive {
+            "pyspark_pmod"
+        } else {
+            "pyspark_mod"
+        }
+        .into();
+    }
+    expr
+}
+
+pub(crate) fn remainder_expr(left: Expr, right: Expr, ansi_enabled: bool, positive: bool) -> Expr {
+    left.map_many(
+        move |cols| {
+            expect_col(crate::udfs::apply_pyspark_mod_with_ansi(
+                cols,
+                ansi_enabled,
+                positive,
+            ))
+        },
         &[right],
         |_schema, fields| {
             let dtype = pyspark_integer_type(fields[0].dtype(), fields[1].dtype())
                 .unwrap_or(DataType::Float64);
             Ok(Field::new(fields[0].name().clone(), dtype))
         },
-    );
-    if let Expr::AnonymousFunction { fmt_str, .. } = &mut expr {
-        **fmt_str = "pyspark_mod".into();
-    }
-    expr
+    )
+}
+
+/// Negation and absolute value both overflow only at the signed minimum.
+/// Keep the check in the plan so a reused Column picks up the session setting.
+pub(crate) fn unary_overflow_guard(input: Expr, ansi_enabled: bool) -> Expr {
+    input.map_with_fmt_str(
+        move |column| {
+            use polars::prelude::ChunkAgg;
+            // Polars stores window ranks as unsigned values, which cannot
+            // be negated directly. Expose them as signed Spark integers.
+            if column.dtype().is_unsigned_integer() {
+                return column.cast(&DataType::Int64);
+            }
+            if ansi_enabled {
+                let overflow = match column.dtype() {
+                    DataType::Int8 => column.i8()?.min() == Some(i8::MIN),
+                    DataType::Int16 => column.i16()?.min() == Some(i16::MIN),
+                    DataType::Int32 => column.i32()?.min() == Some(i32::MIN),
+                    DataType::Int64 => column.i64()?.min() == Some(i64::MIN),
+                    _ => false,
+                };
+                if overflow {
+                    polars::prelude::polars_bail!(ComputeError: "[ARITHMETIC_OVERFLOW] integer overflow");
+                }
+            }
+            Ok(column)
+        },
+        |_, field| {
+            if field.dtype().is_unsigned_integer() {
+                Ok(Field::new(field.name().clone(), DataType::Int64))
+            } else {
+                Ok(field.clone())
+            }
+        },
+        "unary_overflow_guard",
+    )
 }
 
 /// Mark an ExprIr arithmetic expression for plan-time dispatch. Decimal and
@@ -147,9 +203,11 @@ pub(crate) fn expr_ir_binary_arithmetic_expr(
             let decimal_float = (matches!(left_type, DataType::Decimal(..))
                 && right_type.is_float())
                 || (matches!(right_type, DataType::Decimal(..)) && left_type.is_float());
-            let use_decimal_arithmetic = exact_decimal || decimal_float;
+            let use_pyspark_arithmetic = exact_decimal
+                || decimal_float
+                || pyspark_integer_type(left_type, right_type).is_some();
 
-            let result = match (eval_op, ansi_enabled, use_decimal_arithmetic) {
+            let result = match (eval_op, ansi_enabled, use_pyspark_arithmetic) {
                 (crate::decimal_arithmetic::BinaryOp::Add, _, true) => {
                     crate::udfs::apply_pyspark_add_with_precision_loss(
                         cols,
@@ -667,18 +725,21 @@ impl Column {
         find_value_preserving_literal(&self.expr)
     }
 
-    /// Whether this expression is made only from a scalar literal and wrappers
-    /// that can be evaluated without input columns. Series and range literals
+    /// Whether the expression applies only elementwise operations to scalar
+    /// literals and can be evaluated without input columns. Series and range literals
     /// can expand to multiple rows and must remain regular expressions for
     /// aggregations.
     pub(crate) fn is_scalar_literal_expression(&self) -> bool {
         fn is_scalar_literal(expr: &Expr) -> bool {
             match expr {
                 Expr::Literal(LiteralValue::Dyn(_) | LiteralValue::Scalar(_)) => true,
-                Expr::AnonymousFunction { input, fmt_str, .. }
-                    if matches!(fmt_str.as_str(), "cast_integer" | "try_cast_integer") =>
-                {
-                    input.len() == 1 && is_scalar_literal(&input[0])
+                Expr::AnonymousFunction { input, options, .. } => {
+                    options.is_elementwise()
+                        && !input.is_empty()
+                        && input.iter().all(is_scalar_literal)
+                }
+                Expr::BinaryExpr { left, right, .. } => {
+                    is_scalar_literal(left) && is_scalar_literal(right)
                 }
                 Expr::Alias(inner, _) => is_scalar_literal(inner.as_ref()),
                 Expr::Cast { expr: inner, .. } => is_scalar_literal(inner.as_ref()),
@@ -2086,7 +2147,14 @@ impl Column {
 
     /// Absolute value (PySpark abs)
     pub fn abs(&self) -> Column {
-        Self::from_expr(self.expr().clone().abs(), None)
+        Self::from_expr(
+            unary_overflow_guard(
+                self.expr().clone(),
+                crate::udf_context::get_thread_ansi_enabled(),
+            )
+            .abs(),
+            None,
+        )
     }
 
     /// Ceiling (PySpark ceil)
@@ -2133,8 +2201,13 @@ impl Column {
 
     /// Unary minus (PySpark negate, negative).
     pub fn negate(&self) -> Column {
-        use polars::prelude::*;
-        Self::from_expr(self.expr().clone() * lit(-1), None)
+        Self::from_expr(
+            -unary_overflow_guard(
+                self.expr().clone(),
+                crate::udf_context::get_thread_ansi_enabled(),
+            ),
+            None,
+        )
     }
 
     /// Multiply with PySpark-style string/number coercion (used by Python Column operators).
@@ -2195,6 +2268,7 @@ impl Column {
             self.expr().clone(),
             other.expr().clone(),
             crate::udf_context::get_thread_ansi_enabled(),
+            false,
         );
         Self::from_expr(expr, None)
     }
@@ -2233,7 +2307,7 @@ impl Column {
 
     /// Modulo (PySpark %). Broadcasts scalars.
     pub fn mod_(&self, other: &Column) -> Column {
-        Self::from_expr(self.expr().clone() % other.expr().clone(), None)
+        self.mod_pyspark(other)
     }
 
     /// Square root (PySpark sqrt)
@@ -2924,11 +2998,11 @@ impl Column {
 
     /// Positive modulus (PySpark pmod). Column method: pmod(self, other).
     pub fn pmod(&self, divisor: &Column) -> Column {
-        let args = [divisor.expr().clone()];
-        let expr = self.expr().clone().map_many(
-            |cols| expect_col(crate::udfs::apply_pmod(cols)),
-            &args,
-            |_schema, fields| Ok(Field::new(fields[0].name().clone(), DataType::Float64)),
+        let expr = pyspark_mod_expr(
+            self.expr().clone(),
+            divisor.expr().clone(),
+            crate::udf_context::get_thread_ansi_enabled(),
+            true,
         );
         Self::from_expr(expr, None)
     }

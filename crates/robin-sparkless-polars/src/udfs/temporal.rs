@@ -843,29 +843,6 @@ pub fn apply_date_from_unix_date(column: Column) -> PolarsResult<Option<Column>>
     Ok(Some(Column::new(name, out)))
 }
 
-/// pmod(dividend, divisor) - positive modulus.
-pub fn apply_pmod(columns: &mut [Column]) -> PolarsResult<Option<Column>> {
-    if columns.len() < 2 {
-        return Err(PolarsError::ComputeError("pmod needs two columns".into()));
-    }
-    let name = columns[0].field().into_owned().name;
-    let a_series = std::mem::take(&mut columns[0]).take_materialized_series();
-    let b_series = std::mem::take(&mut columns[1]).take_materialized_series();
-    let a = float_series_to_f64(&a_series)?;
-    let b = float_series_to_f64(&b_series)?;
-    let out = Float64Chunked::from_iter_options(
-        name.as_str().into(),
-        a.into_iter().zip(&b).map(|(oa, ob)| match (oa, ob) {
-            (Some(x), Some(y)) if y != 0.0 => {
-                let r = x % y;
-                Some(if r >= 0.0 { r } else { r + y.abs() })
-            }
-            _ => None,
-        }),
-    );
-    Ok(Some(Column::new(name, out.into_series())))
-}
-
 /// factorial(n) - n! for n in 0..=20; null otherwise.
 fn factorial_u64(n: i64) -> Option<i64> {
     if n < 0 {
