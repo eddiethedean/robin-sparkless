@@ -244,3 +244,96 @@ def test_aggregate_cast_respects_ansi_and_preserves_names(spark):
         df.groupBy("g").agg(F.sum("x").cast("int")).collect()
     safe = df.groupBy("g").agg(F.try_cast(F.max("x"), "int").alias("safe"))
     assert safe.first().safe is None
+
+
+@pytest.mark.parametrize("bits", [32, 64])
+def test_sql_unary_integer_literals(spark, bits):
+    minimum = -(1 << (bits - 1))
+    for ansi in ["false", "true"]:
+        spark.conf.set("spark.sql.ansi.enabled", ansi)
+        assert spark.sql("SELECT abs(1) AS n").first().n == 1
+        for expr in [f"abs({minimum})", f"-({minimum})"]:
+            if ansi == "true":
+                with pytest.raises(ArithmeticError, match="ARITHMETIC_OVERFLOW"):
+                    spark.sql(f"SELECT {expr} AS n").collect()
+            else:
+                assert spark.sql(f"SELECT {expr} AS n").first().n == minimum
+
+
+def test_ansi_checks_only_selected_conditional_arms(spark):
+    spark.conf.set("spark.sql.ansi.enabled", "false")
+    df = spark.createDataFrame(
+        [(2**31 - 1, 0, 3000000000), (5, 2, 3)], "a int, b int, c long"
+    )
+    arms = [
+        (df.a + 1, 6),
+        (df.a * 2, 10),
+        (df.a % df.b, 1),
+        (F.pmod(df.a, df.b), 1),
+        (df.c.cast("int"), 3),
+        ((df.a + 1) * 2, 12),
+    ]
+    for expr, expected in arms:
+        guarded = F.when(df.b == 0, 0).otherwise(expr)
+        spark.conf.set("spark.sql.ansi.enabled", "true")
+        assert [r.n for r in df.select(guarded.alias("n")).collect()] == [0, expected]
+        with pytest.raises(ArithmeticError):
+            df.select(F.when(df.b == 0, expr).otherwise(0).alias("n")).collect()
+
+    chained = (
+        F.when(df.b == 0, 0).when(df.a % df.b == 1, df.c.cast("int")).otherwise(-1)
+    )
+    assert [r.n for r in df.select(chained.alias("n")).collect()] == [0, 3]
+    df.createOrReplaceTempView("ansi_cast_1751")
+    try:
+        for sql, expected in [
+            ("CAST(c AS INT)", 3),
+            ("CAST(c AS INT) + 1", 4),
+            ("(a % b) + 1", 2),
+            ("abs(a % b)", 1),
+            ("-CAST(c AS INT)", -3),
+            ("pmod(a, b) * 2", 2),
+        ]:
+            result = spark.sql(
+                f"SELECT CASE WHEN b = 0 THEN 0 ELSE {sql} END AS n FROM ansi_cast_1751"
+            )
+            assert [r.n for r in result.collect()] == [0, expected]
+    finally:
+        spark.catalog.dropTempView("ansi_cast_1751")
+
+
+@pytest.mark.parametrize("ansi", ["true", "false"])
+def test_decimal_remainder_preserves_scale_and_precision(spark, ansi):
+    from decimal import Decimal
+
+    spark.conf.set("spark.sql.ansi.enabled", ansi)
+    for sql, dtype, value in [
+        ("9007199254740993.0 % 2.0", "decimal(2,1)", "1.0"),
+        ("pmod(9007199254740993.0, 2.0)", "decimal(2,1)", "1.0"),
+        ("pmod(-2.5, 12.12)", "decimal(3,2)", "9.62"),
+        ("pmod(-2.5, -1.2)", "decimal(2,1)", "-0.1"),
+        ("1 % 123.456", "decimal(4,3)", "1.000"),
+        ("cast(1 as int) % 123.456", "decimal(6,3)", "1.000"),
+    ]:
+        result = spark.sql(f"SELECT {sql} AS n")
+        assert result.schema["n"].dataType.simpleString() == dtype
+        assert result.first().n == Decimal(value)
+
+    df = spark.createDataFrame(
+        [(Decimal("9007199254740993.0"),), (None,)], "a decimal(20,1)"
+    )
+    for expr in [df.a % F.lit(Decimal("2.0")), F.pmod(df.a, F.lit(Decimal("2.0")))]:
+        assert [r.n for r in df.select(expr.alias("n")).collect()] == [
+            Decimal("1.0"),
+            None,
+        ]
+
+    for expr, error in [
+        ("1.0 % 0.0", "REMAINDER_BY_ZERO"),
+        ("pmod(-1.0, 999.0)", "NUMERIC_VALUE_OUT_OF_RANGE"),
+    ]:
+        if ansi == "true":
+            with pytest.raises(ArithmeticError, match=error):
+                spark.sql(f"SELECT {expr} AS n").collect()
+        else:
+            assert spark.sql(f"SELECT {expr} AS n").first().n is None

@@ -16,9 +16,12 @@ Review the [compatibility policy](docs/SUPPORT.md) before upgrading across relea
   Remainder by zero raises in ANSI mode and returns null otherwise ([#1751](https://github.com/eddiethedean/robin-sparkless/issues/1751)).
 - SQL integer arithmetic, negation, absolute value, and casts from strings and
   floating-point values respect ANSI mode. Division propagates null dividends.
-  `pmod` broadcasts literal divisors and preserves integer results.
+  SQL `CASE` and DataFrame `when` skip ANSI errors in inactive branches.
+- `pmod` broadcasts literal divisors and preserves integer results. Decimal
+  remainder and `pmod` retain precision beyond the exact range of doubles.
 - Ordered window counts evaluate cast literals and computed expressions for
-  each row, including bounded ROWS and RANGE frames ([#1680](https://github.com/eddiethedean/robin-sparkless/issues/1680)).
+  each row. Counts respect unbounded ROWS frames and group equal ordering
+  keys, including nulls, in RANGE frames ([#1680](https://github.com/eddiethedean/robin-sparkless/issues/1680)).
 
 ### Documentation
 

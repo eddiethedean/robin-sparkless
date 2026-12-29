@@ -141,6 +141,73 @@ fn rescale(value: BigInt, from: usize, to: usize) -> BigInt {
     }
 }
 
+/// Spark uses the smaller integral width and the larger fractional width
+/// for both remainder operators. Numeric literals use their actual digits.
+pub(crate) fn remainder_type(
+    left: &DataType,
+    right: &DataType,
+    literal_digits: [Option<usize>; 2],
+) -> Option<DataType> {
+    if !matches!(left, DataType::Decimal(..)) && !matches!(right, DataType::Decimal(..)) {
+        return None;
+    }
+    let shape = |dtype: &DataType, digits: Option<usize>| {
+        digits.map(|p| (p, 0)).or_else(|| decimal_shape(dtype))
+    };
+    let (p1, s1) = shape(left, literal_digits[0])?;
+    let (p2, s2) = shape(right, literal_digits[1])?;
+    let scale = s1.max(s2);
+    Some(DataType::Decimal((p1 - s1).min(p2 - s2) + scale, scale))
+}
+
+/// Work in integer coefficients at a common scale. The intermediate
+/// coefficients may exceed 128 bits even when the final remainder fits.
+pub(crate) fn remainder(
+    left: &Series,
+    right: &Series,
+    dtype: &DataType,
+    positive: bool,
+    ansi: bool,
+) -> PolarsResult<Series> {
+    let DataType::Decimal(precision, scale) = dtype else {
+        polars_bail!(ComputeError: "expected decimal remainder type");
+    };
+    let factor = |dtype: &DataType| ten_pow(scale - decimal_shape(dtype).map_or(0, |(_, s)| s));
+    let left_factor = factor(left.dtype());
+    let right_factor = factor(right.dtype());
+    let limit = ten_pow(*precision);
+    let mut result = Vec::with_capacity(left.len());
+    for row in 0..left.len() {
+        let (Some(a), Some(b)) = (coefficient(left.get(row)?), coefficient(right.get(row)?)) else {
+            result.push(None);
+            continue;
+        };
+        if b.is_zero() {
+            if ansi {
+                polars_bail!(ComputeError: "[REMAINDER_BY_ZERO] remainder by zero");
+            }
+            result.push(None);
+            continue;
+        }
+        let b = b * &right_factor;
+        let mut value = (a * &left_factor) % &b;
+        if positive && value.is_negative() && b.is_positive() {
+            value += b;
+        }
+        if value.abs() >= limit {
+            if ansi {
+                polars_bail!(ComputeError: "[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION] remainder exceeds DECIMAL({}, {})", precision, scale);
+            }
+            result.push(None);
+        } else {
+            result.push(value.to_i128());
+        }
+    }
+    Series::new(left.name().clone(), result)
+        .into_decimal(*precision, *scale)
+        .map(|series| series.into_series())
+}
+
 /// Evaluate decimal/integer Column arithmetic without a Float64 conversion.
 pub(crate) fn evaluate(
     left: &Series,

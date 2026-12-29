@@ -200,7 +200,7 @@ pub fn sum(col: &Column) -> Column {
     c
 }
 
-fn integral_literal_decimal_type(expression: &Expr) -> Option<DataType> {
+pub(crate) fn integral_literal_digits(expression: &Expr) -> Option<usize> {
     let column = Column::from_expr(expression.clone(), None);
     let value = match column.value_preserving_literal_value()? {
         LiteralValue::Dyn(polars_plan::prelude::DynLiteralValue::Int(value)) => *value,
@@ -210,7 +210,11 @@ fn integral_literal_decimal_type(expression: &Expr) -> Option<DataType> {
         _ => return None,
     };
     let precision = value.unsigned_abs().to_string().len();
-    (precision <= 38).then_some(DataType::Decimal(precision, 0))
+    (precision <= 38).then_some(precision)
+}
+
+fn integral_literal_decimal_type(expression: &Expr) -> Option<DataType> {
+    integral_literal_digits(expression).map(|p| DataType::Decimal(p, 0))
 }
 
 /// Bind runtime-dependent expressions to the configuration of the plan being analyzed.

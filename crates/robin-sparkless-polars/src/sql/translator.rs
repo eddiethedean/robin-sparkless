@@ -2568,24 +2568,33 @@ fn record_ansi_failure(condition: Expr, message: &'static str) {
 }
 
 fn sql_remainder(left: Expr, right: Expr, positive: bool) -> Expr {
-    // SQL evaluates both branches of CASE. Delay the error until the
-    // translator has applied the selected branch's mask.
-    let ansi = crate::udf_context::get_thread_ansi_enabled();
-    if SQL_EXPR_TRANSLATION_DEPTH.with(|depth| depth.get() == 0) {
-        return crate::column::remainder_expr(left, right, ansi, positive);
+    crate::column::pyspark_mod_expr(
+        left,
+        right,
+        crate::udf_context::get_thread_ansi_enabled(),
+        positive,
+    )
+}
+
+// Dynamic numeric literals have an unknown Polars dtype until planning.
+// Resolve it before unary overflow checks and anonymous-function inference.
+fn sql_unary_operand(input: Expr) -> Expr {
+    use polars::prelude::{DataType, LiteralValue};
+    use polars_plan::prelude::DynLiteralValue;
+    match &input {
+        Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => {
+            let dtype = if i32::try_from(*n).is_ok() {
+                DataType::Int32
+            } else {
+                DataType::Int64
+            };
+            input.cast(dtype)
+        }
+        Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_))) => {
+            input.cast(DataType::Float64)
+        }
+        _ => input,
     }
-    if ansi {
-        record_ansi_failure(
-            left.clone().is_not_null().and(
-                right
-                    .clone()
-                    .cast(polars::prelude::DataType::Float64)
-                    .eq(lit(0.0)),
-            ),
-            "[REMAINDER_BY_ZERO] remainder by zero",
-        );
-    }
-    crate::column::remainder_expr(left, right, false, positive)
 }
 
 fn check_sql_unary_overflow(input: &Expr, df: Option<&DataFrame>) -> Result<(), PolarsError> {
@@ -2614,7 +2623,9 @@ fn check_sql_unary_overflow(input: &Expr, df: Option<&DataFrame>) -> Result<(), 
 fn mask_ansi_failures_since(start: usize, condition: Expr) {
     SQL_EXPR_ANSI_FAILURES.with(|failures| {
         for (failure, _) in failures.borrow_mut().iter_mut().skip(start) {
-            *failure = condition.clone().and(failure.clone());
+            *failure = condition
+                .clone()
+                .and(functions::mask_ansi_inputs(failure.clone(), &condition));
         }
     });
 }
@@ -2924,8 +2935,9 @@ fn sql_expr_to_polars_with_qualifiers_inner(
             let e = sql_expr_to_polars_with_qualifiers(expr, session, df, having_agg_map, having_agg_list, relation_qualifiers)?;
             match op {
                 spark_sql_parser::ast::UnaryOperator::Minus => {
-                    check_sql_unary_overflow(&e, df)?;
-                    Ok(-e)
+                    let operand = sql_unary_operand(e);
+                    check_sql_unary_overflow(&operand, df)?;
+                    Ok(-operand)
                 }
                 spark_sql_parser::ast::UnaryOperator::Not => Ok(e.not()),
                 spark_sql_parser::ast::UnaryOperator::BitwiseNot => {
@@ -3066,7 +3078,9 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                     having_agg_list,
                     relation_qualifiers,
                 )?;
-                mask_ansi_failures_since(condition_start, prior_match.clone().not());
+                let remaining = prior_match.clone().not();
+                mask_ansi_failures_since(condition_start, remaining.clone());
+                let condition_value = functions::mask_ansi_inputs(condition_value, &remaining);
                 let condition_value = if let Some(operand) = &operand_expr {
                     operand.clone().eq(condition_value)
                 } else {
@@ -3087,6 +3101,7 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                     relation_qualifiers,
                 )?;
                 mask_ansi_failures_since(result_start, selected.clone());
+                let result = functions::mask_ansi_inputs(result, &selected);
                 branches.push((selected, result));
                 prior_match = prior_match.or(condition_truth);
             }
@@ -3103,7 +3118,9 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                 )?,
                 None => lit(polars::prelude::NULL),
             };
-            mask_ansi_failures_since(else_start, prior_match.not());
+            let remaining = prior_match.not();
+            mask_ansi_failures_since(else_start, remaining.clone());
+            expr = functions::mask_ansi_inputs(expr, &remaining);
             for (selected, result) in branches.into_iter().rev() {
                 expr = when(selected).then(result).otherwise(expr);
             }
@@ -3195,11 +3212,12 @@ fn sql_scalar_builtin_to_expr(
             name == "PMOD",
         ),
         "ABS" if args.len() == 1 => {
+            let operand = sql_unary_operand(args[0].expr().clone());
             if SQL_EXPR_TRANSLATION_DEPTH.with(|depth| depth.get() == 0) {
-                args[0].abs().expr().clone()
+                Column::from_expr(operand, None).abs().expr().clone()
             } else {
-                check_sql_unary_overflow(args[0].expr(), df)?;
-                args[0].expr().clone().abs()
+                check_sql_unary_overflow(&operand, df)?;
+                operand.abs()
             }
         }
         "REGEXP_EXTRACT" if args.len() >= 2 => {

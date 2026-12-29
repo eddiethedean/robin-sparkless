@@ -426,6 +426,7 @@ fn to_py_err_msg(msg: &str) -> PyErr {
         || msg.contains("[CAST_OVERFLOW]")
         || msg.contains("[DIVIDE_BY_ZERO]")
         || msg.contains("[REMAINDER_BY_ZERO]")
+        || msg.contains("[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]")
         || msg.contains("divide by zero")
         || msg.contains("Division by zero")
     {

@@ -101,7 +101,29 @@ pub(crate) fn pyspark_mod_expr(
     ansi_enabled: bool,
     positive: bool,
 ) -> Expr {
-    let mut expr = remainder_expr(left, right, ansi_enabled, positive);
+    let literal_digits = [
+        crate::functions::integral_literal_digits(&left),
+        crate::functions::integral_literal_digits(&right),
+    ];
+    let mut expr = left.map_many(
+        move |cols| {
+            expect_col(crate::udfs::apply_pyspark_mod_with_ansi(
+                cols,
+                ansi_enabled,
+                positive,
+                literal_digits,
+            ))
+        },
+        &[right],
+        move |_schema, fields| {
+            let left = fields[0].dtype();
+            let right = fields[1].dtype();
+            let dtype = crate::decimal_arithmetic::remainder_type(left, right, literal_digits)
+                .or_else(|| pyspark_integer_type(left, right))
+                .unwrap_or(DataType::Float64);
+            Ok(Field::new(fields[0].name().clone(), dtype))
+        },
+    );
     if let Expr::AnonymousFunction { fmt_str, .. } = &mut expr {
         **fmt_str = if positive {
             "pyspark_pmod"
@@ -111,24 +133,6 @@ pub(crate) fn pyspark_mod_expr(
         .into();
     }
     expr
-}
-
-pub(crate) fn remainder_expr(left: Expr, right: Expr, ansi_enabled: bool, positive: bool) -> Expr {
-    left.map_many(
-        move |cols| {
-            expect_col(crate::udfs::apply_pyspark_mod_with_ansi(
-                cols,
-                ansi_enabled,
-                positive,
-            ))
-        },
-        &[right],
-        |_schema, fields| {
-            let dtype = pyspark_integer_type(fields[0].dtype(), fields[1].dtype())
-                .unwrap_or(DataType::Float64);
-            Ok(Field::new(fields[0].name().clone(), dtype))
-        },
-    )
 }
 
 /// Negation and absolute value both overflow only at the signed minimum.
@@ -486,6 +490,43 @@ fn window_order_exprs(order_by_encoded: &[String]) -> (Vec<Expr>, Vec<bool>) {
     (names.iter().map(|name| col(*name)).collect(), descending)
 }
 
+/// The default ordered frame is RANGE UNBOUNDED PRECEDING TO CURRENT ROW.
+/// Rows with equal sort keys (including nulls) share both frame boundaries.
+fn peer_count_expr(input: Expr, order: &[Expr], start: i64, end: i64) -> Expr {
+    input.apply_many(
+        move |columns| {
+            use polars::prelude::{NamedFrom, Series};
+            let (input, keys) = columns.split_first().expect("COUNT has an operand");
+            let len = input.len();
+            let total = (len - input.null_count()) as i64;
+            let mut result = Vec::with_capacity(len);
+            let mut count = 0i64;
+            let mut row = 0;
+            while row < len {
+                let first = row;
+                let lower = if start == 0 { count } else { 0 };
+                'peers: loop {
+                    count += i64::from(!input.get(row)?.is_null());
+                    row += 1;
+                    if row == len {
+                        break;
+                    }
+                    for key in keys {
+                        if key.get(row)? != key.get(first)? {
+                            break 'peers;
+                        }
+                    }
+                }
+                let upper = if end == i64::MAX { total } else { count };
+                result.resize(row, upper - lower);
+            }
+            Ok(Series::new(input.name().clone(), result).into())
+        },
+        order,
+        |_, fields| Ok(Field::new(fields[0].name().clone(), DataType::Int64)),
+    )
+}
+
 /// Value-based window frame (RANGE BETWEEN). Evaluated eagerly in with_column.
 #[derive(Debug, Clone)]
 pub struct RangeWindowSpec {
@@ -730,24 +771,36 @@ impl Column {
     /// can expand to multiple rows and must remain regular expressions for
     /// aggregations.
     pub(crate) fn is_scalar_literal_expression(&self) -> bool {
-        fn is_scalar_literal(expr: &Expr) -> bool {
-            match expr {
-                Expr::Literal(LiteralValue::Dyn(_) | LiteralValue::Scalar(_)) => true,
-                Expr::AnonymousFunction { input, options, .. } => {
-                    options.is_elementwise()
-                        && !input.is_empty()
-                        && input.iter().all(is_scalar_literal)
-                }
-                Expr::BinaryExpr { left, right, .. } => {
-                    is_scalar_literal(left) && is_scalar_literal(right)
-                }
-                Expr::Alias(inner, _) => is_scalar_literal(inner.as_ref()),
-                Expr::Cast { expr: inner, .. } => is_scalar_literal(inner.as_ref()),
-                _ => false,
+        use polars::prelude::Schema;
+        use polars_plan::prelude::{Arena, ExprToIRContext, to_expr_ir};
+
+        // Aggregates and window functions can return a scalar but depend on
+        // the input rows. Only ask Polars about literal-only computations.
+        let mut has_builtin = false;
+        for node in &self.expr {
+            match node {
+                Expr::Literal(value) if value.is_scalar() => {}
+                Expr::AnonymousFunction { input, options, .. }
+                    if options.is_elementwise() && !input.is_empty() => {}
+                Expr::Function { input, .. } if !input.is_empty() => has_builtin = true,
+                Expr::BinaryExpr { .. }
+                | Expr::Alias(..)
+                | Expr::Cast { .. }
+                | Expr::Ternary { .. } => {}
+                _ => return false,
             }
         }
+        if !has_builtin {
+            return true;
+        }
 
-        is_scalar_literal(&self.expr)
+        // Built-ins include both elementwise operations and functions like
+        // repeat that expand one value to many rows. Use their plan metadata.
+        let mut arena = Arena::with_capacity(5);
+        let schema = Schema::default();
+        let mut context = ExprToIRContext::new(&mut arena, &schema);
+        context.allow_unknown = true;
+        to_expr_ir(self.expr.clone(), &mut context).is_ok_and(|expr| expr.is_scalar(&arena))
     }
 
     /// Return the observable type of a literal expression.  A literal Cast has
@@ -3098,7 +3151,7 @@ impl Column {
                 && start != UNBOUNDED_PRECEDING
                 && end != UNBOUNDED_FOLLOWING
                 && use_running_aggregate
-                && has_rolling_source
+                && (self.source_for_running.is_some() || self.source_for_running_mean.is_some())
         });
 
         if use_rolling {
@@ -3146,18 +3199,6 @@ impl Column {
                     over_opts.1,
                     WindowMapping::default(),
                 )?
-            } else if let Some(ref src) = self.source_for_running_count {
-                crate::functions::running_sum_expr(
-                    count_input(src).is_not_null().cast(DataType::Int64),
-                    false,
-                    Some((start, end)),
-                )
-                .fill_null(lit(0i64))
-                .over_with_options(
-                    over_opts.0,
-                    over_opts.1,
-                    WindowMapping::default(),
-                )?
             } else {
                 unreachable!("use_rolling requires has_rolling_source")
             };
@@ -3166,7 +3207,13 @@ impl Column {
 
         // RANGE frame (value-based): evaluate eagerly in with_column via RangeWindowSpec.
         if let Some((kind, start, end)) = frame {
-            if kind == "range" && order_by_encoded.len() == 1 && has_rolling_source {
+            let peer_bounds =
+                matches!(start, UNBOUNDED_PRECEDING | 0) && matches!(end, 0 | UNBOUNDED_FOLLOWING);
+            if kind == "range"
+                && order_by_encoded.len() == 1
+                && has_rolling_source
+                && !(self.source_for_running_count.is_some() && peer_bounds)
+            {
                 let order_name = order_by_encoded[0]
                     .trim()
                     .strip_prefix('-')
@@ -3175,7 +3222,12 @@ impl Column {
                 if let Some(src) = &self.source_for_running_count {
                     // The shared RANGE evaluator expects ascending input.
                     let (start, end) = if order_by_encoded[0].trim().starts_with('-') {
-                        (end.saturating_neg(), start.saturating_neg())
+                        let reverse_bound = |bound| match bound {
+                            UNBOUNDED_PRECEDING => UNBOUNDED_FOLLOWING,
+                            UNBOUNDED_FOLLOWING => UNBOUNDED_PRECEDING,
+                            n => -n,
+                        };
+                        (reverse_bound(end), reverse_bound(start))
                     } else {
                         (start, end)
                     };
@@ -3217,7 +3269,24 @@ impl Column {
             }
         }
 
-        let base_expr = if use_running_aggregate {
+        let base_expr = if let Some(src) = &self.source_for_running_count
+            && !order_by_encoded.is_empty()
+        {
+            let input = count_input(src);
+            match frame {
+                Some(("rows", start, end)) => crate::functions::running_sum_expr(
+                    input.is_not_null().cast(DataType::Int64),
+                    false,
+                    Some((start, end)),
+                )
+                .fill_null(lit(0i64)),
+                _ => {
+                    let (_, start, end) = frame.unwrap_or(("range", UNBOUNDED_PRECEDING, 0));
+                    let (order, _) = window_order_exprs(order_by_encoded);
+                    peer_count_expr(input, &order, start, end)
+                }
+            }
+        } else if use_running_aggregate {
             if let Some(ref src) = self.source_for_running_mean {
                 crate::functions::running_avg_expr(
                     col(src),
@@ -3230,9 +3299,6 @@ impl Column {
                     crate::udf_context::get_thread_ansi_enabled(),
                     None,
                 )
-            } else if let Some(ref src) = self.source_for_running_count {
-                // Running count in window order (PySpark count().over(order); #1218).
-                count_input(src).cum_count(false).cast(DataType::Int64)
             } else {
                 self.expr().clone()
             }

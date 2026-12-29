@@ -163,18 +163,25 @@ pub fn apply_pyspark_mod(columns: &mut [Column]) -> PolarsResult<Option<Column>>
         columns,
         crate::udf_context::get_thread_ansi_enabled(),
         false,
+        [None; 2],
     )
 }
 
 /// Positive modulus with Spark's signed-divisor semantics.
 pub fn apply_pmod(columns: &mut [Column]) -> PolarsResult<Option<Column>> {
-    apply_pyspark_mod_with_ansi(columns, crate::udf_context::get_thread_ansi_enabled(), true)
+    apply_pyspark_mod_with_ansi(
+        columns,
+        crate::udf_context::get_thread_ansi_enabled(),
+        true,
+        [None; 2],
+    )
 }
 
 pub(crate) fn apply_pyspark_mod_with_ansi(
     columns: &mut [Column],
     ansi_enabled: bool,
     positive: bool,
+    literal_digits: [Option<usize>; 2],
 ) -> PolarsResult<Option<Column>> {
     fn remainder<T: num_traits::Zero>(
         pair: (Option<T>, Option<T>),
@@ -200,7 +207,11 @@ pub(crate) fn apply_pyspark_mod_with_ansi(
     let b = std::mem::take(&mut columns[1]).take_materialized_series();
     let (a, b) = broadcast_binary_inputs(a, b, "pyspark_mod")?;
     let name = a.name().clone();
-    let out = if let Some(dtype) = crate::column::pyspark_integer_type(a.dtype(), b.dtype()) {
+    let out = if let Some(dtype) =
+        crate::decimal_arithmetic::remainder_type(a.dtype(), b.dtype(), literal_digits)
+    {
+        crate::decimal_arithmetic::remainder(&a, &b, &dtype, positive, ansi_enabled)?
+    } else if let Some(dtype) = crate::column::pyspark_integer_type(a.dtype(), b.dtype()) {
         // Spark's remainder follows the dividend's sign. MIN % -1 is zero.
         let a = a.cast(&DataType::Int64)?;
         let b = b.cast(&DataType::Int64)?;
