@@ -766,6 +766,37 @@ pub fn filter(
     Ok(super::DataFrame::from_lazy_with_options(lf, case_sensitive))
 }
 
+/// Evaluate each ordered partition as a window expression so both select
+/// and withColumn can consume RANGE counts, including computed operands.
+pub(crate) fn range_count_expr(order: Expr, input: Expr, start: i64, end: i64) -> Expr {
+    order.apply_many(
+        move |columns| {
+            let mut order = columns[0].clone();
+            let mut values = columns[1].clone();
+            order.rename("order".into());
+            values.rename("value".into());
+            let partition = polars::prelude::DataFrame::new_infer_height(vec![order, values])?;
+            compute_range_window_series(
+                &partition,
+                &[],
+                "order",
+                "value",
+                start,
+                end,
+                RangeWindowAgg::Count,
+            )
+            .map(Into::into)
+        },
+        &[input],
+        |_, fields| {
+            Ok(polars::prelude::Field::new(
+                fields[0].name().clone(),
+                DataType::Int64,
+            ))
+        },
+    )
+}
+
 /// Compute RANGE BETWEEN window aggregate on a DataFrame already sorted by (partition_by, order_by).
 /// Returns a Series of the same length. start/end are in same units as order column (e.g. i64); unbounded = i64::MIN/i64::MAX.
 fn compute_range_window_series(
@@ -938,7 +969,7 @@ fn compute_range_window_series(
                 None => 0,
             };
             result.push(if window.is_some() || has_order_value[idx] {
-                Some(count as f64)
+                Some(count as i64)
             } else {
                 None
             });

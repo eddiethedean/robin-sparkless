@@ -1,6 +1,6 @@
 use polars::prelude::{
     DataType, Expr, Field, LiteralValue, PolarsError, PolarsResult, RankMethod, RankOptions,
-    RollingOptionsFixedWindow, SortOptions, TimeUnit, WindowMapping, as_struct, col, lit,
+    SortOptions, TimeUnit, WindowMapping, as_struct, col, lit,
 };
 use polars_plan::dsl::AggExpr;
 use polars_plan::prelude::DynLiteralValue;
@@ -469,6 +469,9 @@ pub struct Column {
     pub first_last_value: Option<FirstLastValue>,
     /// When Some, over_window uses cum_count for running count semantics (PySpark count().over(order); #1218).
     pub source_for_running_count: Option<String>,
+    /// A computed COUNT operand has no source column name. Keep its value for
+    /// ordered frames, where nullness determines the contribution of each row.
+    pub(crate) count_operand: Option<Expr>,
     /// When Some, with_column evaluates range window eagerly (RANGE BETWEEN; value-based frame).
     pub range_window_spec: Option<RangeWindowSpec>,
 }
@@ -496,6 +499,7 @@ impl Column {
             source_for_running_mean: None,
             first_last_value: None,
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -513,6 +517,7 @@ impl Column {
             source_for_running_mean: None,
             first_last_value: None,
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -535,6 +540,7 @@ impl Column {
                 is_last: true,
             }),
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -551,6 +557,7 @@ impl Column {
             source_for_running_mean: None,
             first_last_value: None,
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -571,6 +578,7 @@ impl Column {
             source_for_running_mean: None,
             first_last_value: None,
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -591,6 +599,7 @@ impl Column {
             source_for_running_mean: None,
             first_last_value: None,
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -666,6 +675,11 @@ impl Column {
         fn is_scalar_literal(expr: &Expr) -> bool {
             match expr {
                 Expr::Literal(LiteralValue::Dyn(_) | LiteralValue::Scalar(_)) => true,
+                Expr::AnonymousFunction { input, fmt_str, .. }
+                    if matches!(fmt_str.as_str(), "cast_integer" | "try_cast_integer") =>
+                {
+                    input.len() == 1 && is_scalar_literal(&input[0])
+                }
                 Expr::Alias(inner, _) => is_scalar_literal(inner.as_ref()),
                 Expr::Cast { expr: inner, .. } => is_scalar_literal(inner.as_ref()),
                 _ => false,
@@ -717,6 +731,7 @@ impl Column {
             source_for_running_mean: self.source_for_running_mean.clone(),
             first_last_value: self.first_last_value.clone(),
             source_for_running_count: self.source_for_running_count.clone(),
+            count_operand: self.count_operand.clone(),
             range_window_spec: self.range_window_spec.clone(),
         }
     }
@@ -763,6 +778,7 @@ impl Column {
             source_for_running_mean: None,
             first_last_value: None,
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -779,6 +795,7 @@ impl Column {
             source_for_running_mean: None,
             first_last_value: None,
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -2997,6 +3014,7 @@ impl Column {
             }
         }
 
+        let count_input = |src: &str| self.count_operand.clone().unwrap_or_else(|| col(src));
         // Bounded ROWS frame: use rolling window instead of cumulative (#1474).
         let has_rolling_source = self.source_for_running.is_some()
             || self.source_for_running_mean.is_some()
@@ -3011,14 +3029,6 @@ impl Column {
 
         if use_rolling {
             let (_kind, start, end) = frame.expect("use_rolling implies frame");
-            let window_size = (end - start + 1) as usize;
-            let center = start < 0 && end > 0;
-            let rolling_opts = RollingOptionsFixedWindow {
-                window_size,
-                min_periods: 1,
-                center,
-                ..Default::default()
-            };
             let mut order_exprs: Vec<Expr> = Vec::with_capacity(order_by_encoded.len());
             let mut descending_multi: Vec<bool> = Vec::with_capacity(order_by_encoded.len());
             for s in order_by_encoded.iter() {
@@ -3063,11 +3073,17 @@ impl Column {
                     WindowMapping::default(),
                 )?
             } else if let Some(ref src) = self.source_for_running_count {
-                col(src)
-                    .is_not_null()
-                    .cast(DataType::Int64)
-                    .rolling_sum(rolling_opts)
-                    .over_with_options(over_opts.0, over_opts.1, WindowMapping::default())?
+                crate::functions::running_sum_expr(
+                    count_input(src).is_not_null().cast(DataType::Int64),
+                    false,
+                    Some((start, end)),
+                )
+                .fill_null(lit(0i64))
+                .over_with_options(
+                    over_opts.0,
+                    over_opts.1,
+                    WindowMapping::default(),
+                )?
             } else {
                 unreachable!("use_rolling requires has_rolling_source")
             };
@@ -3082,14 +3098,33 @@ impl Column {
                     .strip_prefix('-')
                     .unwrap_or(order_by_encoded[0].trim())
                     .to_string();
+                if let Some(src) = &self.source_for_running_count {
+                    // The shared RANGE evaluator expects ascending input.
+                    let (start, end) = if order_by_encoded[0].trim().starts_with('-') {
+                        (end.saturating_neg(), start.saturating_neg())
+                    } else {
+                        (start, end)
+                    };
+                    let order = col(&order_name);
+                    let count = crate::dataframe::range_count_expr(
+                        order.clone(),
+                        count_input(src),
+                        start,
+                        end,
+                    )
+                    .over_with_options(
+                        Some(partition_exprs),
+                        Some((vec![order], SortOptions::default())),
+                        WindowMapping::default(),
+                    )?;
+                    return Ok(Self::from_expr(count, None));
+                }
                 let partition_by: Vec<String> =
                     partition_by.iter().map(|s| (*s).to_string()).collect();
                 let (value_col, agg) = if let Some(ref src) = self.source_for_running_mean {
                     (src.clone(), RangeWindowAgg::Mean)
                 } else if let Some(ref src) = self.source_for_running {
                     (src.clone(), RangeWindowAgg::Sum)
-                } else if let Some(ref src) = self.source_for_running_count {
-                    (src.clone(), RangeWindowAgg::Count)
                 } else {
                     unreachable!("has_rolling_source")
                 };
@@ -3123,7 +3158,7 @@ impl Column {
                 )
             } else if let Some(ref src) = self.source_for_running_count {
                 // Running count in window order (PySpark count().over(order); #1218).
-                col(src).cum_count(false).cast(DataType::Int64)
+                count_input(src).cum_count(false).cast(DataType::Int64)
             } else {
                 self.expr().clone()
             }
@@ -3608,6 +3643,7 @@ impl Column {
                 is_last: false,
             }),
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }
@@ -3629,6 +3665,7 @@ impl Column {
                 is_last: true,
             }),
             source_for_running_count: None,
+            count_operand: None,
             range_window_spec: None,
         }
     }

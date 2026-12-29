@@ -137,6 +137,18 @@ pub fn count(col: &Column) -> Column {
     };
     let mut c = Column::from_expr(expr, Some(name));
     c.source_for_running_count = Some(col.name().to_string());
+    // A window needs one value per row, even for a scalar. Repeat the
+    // evaluated operand so a cast that produced NULL still contributes zero.
+    if is_star || is_scalar_literal {
+        let value = if is_star {
+            lit(1i32)
+        } else {
+            col.expr().clone()
+        };
+        c.count_operand = Some(polars::prelude::repeat(value, len()));
+    } else if !matches!(col.expr(), Expr::Column(_)) {
+        c.count_operand = Some(col.expr().clone());
+    }
     c
 }
 

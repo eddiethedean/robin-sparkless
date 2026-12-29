@@ -22,11 +22,11 @@ pub use joins::{
     try_extract_join_eq_columns, try_extract_join_eq_columns_all,
 };
 pub use stats::DataFrameStat;
-pub(crate) use transformations::literal_value_to_serde_value;
 pub use transformations::{
     DataFrameNa, DropColumnSpec, SelectItem, filter, order_by, order_by_exprs, select,
     select_items, select_with_exprs, with_column,
 };
+pub(crate) use transformations::{literal_value_to_serde_value, range_count_expr};
 pub use writer::{DataFrameWriter, SaveMode, WriteFormat, WriteMode};
 
 use crate::column::Column;
