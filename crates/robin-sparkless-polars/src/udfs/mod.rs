@@ -50,7 +50,7 @@ use collections::{
 };
 use complex::{
     binary_series_f64, binary_series_i32, binary_series_i64, broadcast_binary_inputs,
-    pyspark_binary_arith, pyspark_decimal_binary_arith, series_to_f64_pyspark,
+    pyspark_binary_arith, pyspark_exact_binary_arith, series_to_f64_pyspark,
     try_narrow_integral_op,
 };
 use dates::{date_series_to_days, days_to_naive_date, naivedate_to_days};

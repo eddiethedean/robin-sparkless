@@ -7,6 +7,12 @@ Review the [compatibility policy](docs/SUPPORT.md) before upgrading across relea
 
 ## [Unreleased]
 
+### Fixed
+
+- Python DataFrame integer arithmetic preserves the declared width. Overflow and
+  narrowing integer casts raise in ANSI mode and wrap when ANSI is disabled.
+  Remainder by zero raises in ANSI mode and returns null otherwise ([#1751](https://github.com/eddiethedean/robin-sparkless/issues/1751)).
+
 ### Documentation
 
 - Reconcile local, HTTP, Polars Connect and DuckDB execution contracts; correct

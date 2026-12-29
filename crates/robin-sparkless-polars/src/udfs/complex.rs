@@ -541,9 +541,9 @@ pub(super) fn pyspark_binary_arith(
     Ok(Some(Column::new(name, out)))
 }
 
-/// Keep decimal and integral Column arithmetic in exact decimal coefficients.
+/// Keep integer and decimal Column arithmetic out of the Float64 coercion path.
 /// Returns `None` for inputs that should use the regular Float64 coercion path.
-pub(super) fn pyspark_decimal_binary_arith(
+pub(super) fn pyspark_exact_binary_arith(
     columns: &mut [Column],
     ctx: &str,
     op: crate::decimal_arithmetic::BinaryOp,
@@ -557,6 +557,34 @@ pub(super) fn pyspark_decimal_binary_arith(
     }
     let left_type = columns[0].dtype().clone();
     let right_type = columns[1].dtype().clone();
+    use crate::decimal_arithmetic::BinaryOp;
+    if !matches!(op, BinaryOp::Divide)
+        && let Some(dtype) = crate::column::pyspark_integer_type(&left_type, &right_type)
+    {
+        for column in &mut columns[..2] {
+            if column.dtype() != &dtype {
+                *column = column.cast(&dtype)?;
+            }
+        }
+        if ansi_enabled {
+            return match op {
+                BinaryOp::Add => apply_ansi_add(columns),
+                BinaryOp::Subtract => apply_ansi_subtract(columns),
+                BinaryOp::Multiply => apply_ansi_multiply(columns),
+                BinaryOp::Divide => unreachable!(),
+            };
+        }
+        // Polars integer kernels wrap at the common width, as Spark does without ANSI.
+        let left = columns[0].as_materialized_series();
+        let right = columns[1].as_materialized_series();
+        let output = match op {
+            BinaryOp::Add => left + right,
+            BinaryOp::Subtract => left - right,
+            BinaryOp::Multiply => left * right,
+            BinaryOp::Divide => unreachable!(),
+        }?;
+        return Ok(Some(output.into()));
+    }
     let Some(output_type) =
         crate::decimal_arithmetic::result_type(&left_type, &right_type, op, allow_precision_loss)
     else {

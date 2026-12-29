@@ -67,6 +67,13 @@ pub(crate) fn pyspark_binary_arithmetic_expr(
                 schema_op,
                 allow_precision_loss,
             )
+            .or_else(|| {
+                if matches!(schema_op, crate::decimal_arithmetic::BinaryOp::Divide) {
+                    None
+                } else {
+                    pyspark_integer_type(fields[0].dtype(), fields[1].dtype())
+                }
+            })
             .unwrap_or(DataType::Float64);
             Ok(Field::new(fields[0].name().clone(), dtype))
         },
@@ -74,6 +81,32 @@ pub(crate) fn pyspark_binary_arithmetic_expr(
 
     if let Expr::AnonymousFunction { fmt_str, .. } = &mut expr {
         **fmt_str = op.expr_marker().into();
+    }
+    expr
+}
+
+/// Use the same integer promotion for the Python operator schema and its UDF.
+pub(crate) fn pyspark_integer_type(left: &DataType, right: &DataType) -> Option<DataType> {
+    let (left, right) = match (left, right) {
+        (DataType::Null, other) | (other, DataType::Null) => (other, other),
+        _ => (left, right),
+    };
+    let (common, _) = expr_ir_arithmetic_types(left, right)?;
+    common.is_signed_integer().then_some(common)
+}
+
+pub(crate) fn pyspark_mod_expr(left: Expr, right: Expr, ansi_enabled: bool) -> Expr {
+    let mut expr = left.map_many(
+        move |cols| expect_col(crate::udfs::apply_pyspark_mod_with_ansi(cols, ansi_enabled)),
+        &[right],
+        |_schema, fields| {
+            let dtype = pyspark_integer_type(fields[0].dtype(), fields[1].dtype())
+                .unwrap_or(DataType::Float64);
+            Ok(Field::new(fields[0].name().clone(), dtype))
+        },
+    );
+    if let Expr::AnonymousFunction { fmt_str, .. } = &mut expr {
+        **fmt_str = "pyspark_mod".into();
     }
     expr
 }
@@ -2089,7 +2122,7 @@ impl Column {
 
     /// Multiply with PySpark-style string/number coercion (used by Python Column operators).
     ///
-    /// Decimal operands use exact decimal arithmetic. Other operands use PySpark-style
+    /// Integer and decimal operands keep their precision. Other operands use PySpark-style
     /// Double coercion; string columns are parsed where possible and invalid strings become null.
     pub fn multiply_pyspark(&self, other: &Column) -> Column {
         let expr = pyspark_binary_arithmetic_expr(
@@ -2141,11 +2174,10 @@ impl Column {
 
     /// Modulo with PySpark-style string/number coercion (used by Python Column operators).
     pub fn mod_pyspark(&self, other: &Column) -> Column {
-        let args = [other.expr().clone()];
-        let expr = self.expr().clone().map_many(
-            |cols| expect_col(crate::udfs::apply_pyspark_mod(cols)),
-            &args,
-            |_schema, fields| Ok(Field::new(fields[0].name().clone(), DataType::Float64)),
+        let expr = pyspark_mod_expr(
+            self.expr().clone(),
+            other.expr().clone(),
+            crate::udf_context::get_thread_ansi_enabled(),
         );
         Self::from_expr(expr, None)
     }

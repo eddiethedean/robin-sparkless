@@ -13,9 +13,9 @@ pub(super) fn simple_string_to_type(s: &str) -> String {
     }
     match lower.as_str() {
         "string" | "str" => "string".to_string(),
-        "int" | "integer" => "int".to_string(),
+        // The engine's legacy "int" row alias stores i64. Spark INT is always i32.
+        "int" | "integer" | "int32" => "int32".to_string(),
         "short" | "smallint" => "smallint".to_string(),
-        "int32" => "int32".to_string(),
         "bigint" | "long" | "int64" => "long".to_string(),
         "double" | "float64" => "double".to_string(),
         "float" | "float32" => "float".to_string(),

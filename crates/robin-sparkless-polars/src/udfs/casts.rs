@@ -69,7 +69,18 @@ pub fn apply_string_to_int(
                 _ => unreachable!("target is Int16, Int32, or Int64"),
             }
         }
-        DataType::Int16 | DataType::Int32 | DataType::Int64 => series.cast(&target)?,
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+            use polars::chunked_array::cast::CastOptions;
+            if try_cast {
+                series.cast(&target)?
+            } else if strict {
+                series
+                    .strict_cast(&target)
+                    .map_err(|err| compute_err("[CAST_OVERFLOW]", err))?
+            } else {
+                series.cast_with_options(&target, CastOptions::Overflowing)?
+            }
+        }
         DataType::Decimal(_, _) => cast_decimal_to_integer(&series, &target, strict, try_cast)?,
         DataType::Float32 | DataType::Float64 => {
             // #649: f64/f32 -> i32/i64 with truncation; NaN/inf -> null (try_cast) or error (cast).

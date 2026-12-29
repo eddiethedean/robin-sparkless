@@ -1,7 +1,7 @@
 //! Aggregations expression builders.
 
 use super::imports::*;
-use super::numeric::timestamp_cast_expr;
+use super::numeric::{integer_cast_expr, timestamp_cast_expr};
 
 pub(crate) struct DecimalPrefixExtrema {
     len: usize,
@@ -220,6 +220,17 @@ pub(crate) fn bind_runtime_config(expr: Expr, schema: &Schema) -> PolarsResult<E
                     input[0].clone(),
                     fmt_str.as_str().starts_with("cast_"),
                     fmt_str.as_str().ends_with("_ntz"),
+                ));
+            }
+            if fmt_str.as_str() == "cast_integer" && input.len() == 1 {
+                let dtype = expr.to_field(schema)?.dtype().clone();
+                return Ok(integer_cast_expr(input[0].clone(), dtype, false));
+            }
+            if fmt_str.as_str() == "pyspark_mod" && input.len() == 2 {
+                return Ok(crate::column::pyspark_mod_expr(
+                    input[0].clone(),
+                    input[1].clone(),
+                    ansi_enabled,
                 ));
             }
             if let Some(op) =
