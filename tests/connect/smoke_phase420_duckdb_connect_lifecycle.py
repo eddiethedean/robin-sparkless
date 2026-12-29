@@ -338,7 +338,7 @@ def main() -> None:
 
     binary = Path(__import__("sparkless_server_duckdb").executable_path()).resolve()
     version = importlib.metadata.version("sparkless-server-duckdb")
-    assert version == "4.20.0", f"expected exact candidate wheel 4.20.0, got {version}"
+    assert version == "4.20.1", f"expected exact candidate wheel 4.20.1, got {version}"
     client_version = importlib.metadata.version("pyspark-client")
     assert client_version == "4.0.5", (
         f"expected pyspark-client 4.0.5, got {client_version}"

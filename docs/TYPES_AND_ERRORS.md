@@ -1,6 +1,6 @@
 # Types, schemas, and errors
 
-Contract: local Sparkless 4.20.0. For the narrower remote type set, use the
+This page covers local Sparkless 4.20.1. For the narrower remote type set, use the
 [Connect matrix](SPARK_CONNECT.md) and [HTTP result schema](HTTP_API.md).
 
 ## Explicit schema first
@@ -11,6 +11,11 @@ StringType, BooleanType, ByteType, ShortType, IntegerType, LongType, FloatType,
 DoubleType, BinaryType, DateType, TimestampType, and DecimalType. Arrays/maps/
 structs have nested element/key/value/field types; use explicit schemas for empty
 and null-only input. See [generated type signatures](PYTHON_API_SYMBOLS.md).
+
+In 4.20.1, explicit `int` and `integer` fields use signed 32-bit values. Use
+`long` for larger inputs. Python integer literals that fit in 32 bits use
+`int`, so adding 1 to an `int` column containing 2147483647 raises
+`ArithmeticError` with ANSI enabled and returns -2147483648 with ANSI disabled.
 
 Column names alone request inference, not validation of a stable application
 schema. Dictionary input order and numeric widening can differ from Spark.

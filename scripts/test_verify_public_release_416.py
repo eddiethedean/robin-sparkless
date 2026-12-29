@@ -15,13 +15,16 @@ from verify_public_release_416 import (
 )
 
 
-def release_metadata(project, version="4.16.0"):
+def release_metadata(project, version="4.16.0", *, inventory_version=None):
     split = project == "sparkless-native" or (
         project == "sparkless" and tuple(map(int, version.split("."))) >= (4, 18, 1)
     )
-    suffixes = sorted(
-        (SPLIT_PYPI_PLATFORMS if split else PYPI_PLATFORMS_BY_VERSION[version])[project]
+    platforms = (
+        SPLIT_PYPI_PLATFORMS
+        if split
+        else PYPI_PLATFORMS_BY_VERSION[inventory_version or version]
     )
+    suffixes = sorted(platforms[project])
     wheel_project = project.replace("-", "_")
     wheel_python_abi = (
         "py3-none"
@@ -95,6 +98,12 @@ class VerifyPublicRelease416Test(unittest.TestCase):
     def test_accepts_the_420_backend_independent_testing_distribution(self):
         metadata = release_metadata("sparkless-testing", "4.20.0")
         validate_pypi_release(metadata, "sparkless-testing", version="4.20.0")
+
+    def test_accepts_the_4201_testing_distribution(self):
+        metadata = release_metadata(
+            "sparkless-testing", "4.20.1", inventory_version="4.20.0"
+        )
+        validate_pypi_release(metadata, "sparkless-testing", version="4.20.1")
 
     def test_accepts_the_420_universal_api_distribution(self):
         metadata = release_metadata("sparkless", "4.20.0")

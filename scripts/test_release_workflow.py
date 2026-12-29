@@ -353,7 +353,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         step_names = [step.get("name", "") for step in steps]
         commands = "\n".join(step.get("run", "") for step in steps)
         for expected in (
-            "Install exact 4.20.0 server wheels for Phase 4.20 checks",
+            "Install exact 4.20.1 server wheels for Phase 4.20 checks",
             "Exercise Phase 4.20 backend selection, writes and owner recovery",
             "Exercise Phase 4.20 lifecycle through packaged sync and async launchers",
             "Run the packaged Phase 4.20 Spark differential",

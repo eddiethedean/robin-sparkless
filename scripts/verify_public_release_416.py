@@ -202,6 +202,8 @@ def validate_pypi_release(
         inventory_version = "4.18.0"
     elif version.startswith("4.19."):
         inventory_version = "4.19.0"
+    elif version.startswith("4.20."):
+        inventory_version = "4.20.0"
     else:
         inventory_version = version
     try:

@@ -7,6 +7,8 @@ Review the [compatibility policy](docs/SUPPORT.md) before upgrading across relea
 
 ## [Unreleased]
 
+## [4.20.1] - 2026-12-29
+
 ### Fixed
 
 - Python DataFrame integer arithmetic preserves the declared width. Overflow and

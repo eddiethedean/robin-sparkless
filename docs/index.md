@@ -67,6 +67,12 @@ finally:
 
 </div>
 
+## Release candidate 4.20.1
+
+Python DataFrame integer arithmetic preserves the declared width. In ANSI mode,
+overflow, out-of-range integer casts, and remainder by zero raise errors.
+With ANSI disabled, overflow and narrowing casts wrap and remainder by zero returns null.
+
 ## Current release: 4.20.0
 
 Version 4.20.0 is published. See the [release record](RELEASE_EVIDENCE.md) for
