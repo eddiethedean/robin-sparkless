@@ -32,7 +32,10 @@ python3 -m unittest discover -s scripts -p 'test_*release*.py'
 
 Push `codex/release-X.Y.Z` for a non-publishing candidate run. Manual **Release**
 dispatches also build and validate the same artifacts without publishing by default.
-There is one validation path for branches, tags, and manual runs.
+Normal runs require Linux and Windows. Select `test_macos` on a manual dry
+run for additional Mac builds, runtime checks and product acceptance. These
+jobs have separate dependencies and artifacts. They never supply publication
+files. Build and publish the four Mac wheels locally as described below.
 
 For a new release line, merge the reviewed candidate to `main`, wait for CI on the
 merge commit, and tag that commit:
@@ -51,12 +54,11 @@ If a tag was pushed before CI completed, rerun its failed release jobs after CI 
 ## What release checks
 
 The release workflow builds small universal `sparkless`, `sparkless-connect`,
-and `sparkless-testing` distributions, and all eight
-`sparkless-native` `cp311-abi3` extension wheel targets:
-Linux glibc and musl on x86_64/ARM64, macOS Intel/ARM64, and Windows x64/ARM64.
+and `sparkless-testing` distributions, and six hosted `sparkless-native` `cp311-abi3` extension wheels
+for Linux glibc and musl on x86_64/ARM64 and Windows x64/ARM64.
 The native source archive includes the fixed Cargo dependency graph. The workflow
 checks every publishable Rust archive, distinct base and DuckDB server wheels for
-each supported server platform, and both server images. The base server wheel and
+Linux x86_64, and both server images. The base server wheel and
 feature graph must contain no DuckDB/Quack payload; the DuckDB wheel owns its
 executable, matching extension, and license notice. The API wheel must contain no
 native binaries, stay below 1 MiB, and pin the exact compatible native version.
@@ -66,19 +68,18 @@ inventory, enforcing PyPI's 10 GiB default project limit ([PyPI storage limits](
 This catches cumulative quota exhaustion before any publisher runs.
 
 The broad Python suite runs once against the Linux publication wheel. Focused
-native smoke tests run SQL, nested/nullable values, Parquet, and Delta on **every**
+native smoke tests run SQL, nested/nullable values, Parquet, and Delta on every hosted
 wheel with Python 3.11 and 3.14. Linux checks use the declared glibc baseline or
-musl runtime. Both products' wheels (`manylinux_2_28_x86_64` and
-`macosx_14_0_arm64`) run HTTP/Connect lifecycle checks and fresh product-only
+musl runtime. Both products' wheels (`manylinux_2_28_x86_64`) run HTTP/Connect lifecycle checks and fresh product-only
 installs without `sparkless-native`; the consumer matrix also installs and
 exercises each product through its `sparkless` convenience extra. DuckDB source
 checks run only with the DuckDB product and include standalone/live-Quack
 smokes, a locked Spark differential, remote cancellation during shutdown, and
-three slow-reader resource rounds at each measured size on both server platforms.
+three slow-reader resource rounds at each measured size on Linux and on macOS when selected.
 The 4.20.1 release acceptance includes exact-wheel backend selection, Spark 4.0.5
 result/schema differential, typed write/replay, owner restart,
 commit-storage-failure, packaged sync/async Connect lifecycle checks, and
-local/Quack paced-reader resource checks on Linux x86_64 and macOS arm64. The
+local/Quack paced-reader resource checks on Linux x86_64 and optionally on macOS arm64. The
 acceptance also compares packaged HTTP and Connect scheduling performance with
 the published 4.19.0 base server. These checks are part of required release
 acceptance; they do not publish a branch candidate.
@@ -88,7 +89,7 @@ container copies the exact executable from its tested wheel, then checks its
 non-root user, HTTP mutations, public Connect client, and graceful shutdown. The
 source-build Dockerfile remains available for local development.
 
-One acceptance job requires every validation job to succeed, checks package
+The acceptance gate requires every hosted Linux and Windows validation job to succeed, checks package
 names, versions, ABI/platform inventory and Twine metadata, and stages the exact
 checked distributions. It writes `candidate-inventory.json` with the source
 revision and each distribution file's name, size, and SHA-256. Every publisher
@@ -97,11 +98,51 @@ revision or changed/extra files fail the gate. Failed, cancelled, or skipped
 required jobs block all publishers. Container images retain their separate
 SHA-256 manifest.
 
+## Local macOS wheels
+
+Use a clean checkout on an Apple Silicon Mac with Rosetta, Xcode command line
+tools, the repository Rust toolchain, ARM64 Python 3.11 and 3.14 on PATH, and
+Intel Python 3.11 and 3.14. For example, use uv for the Intel interpreters.
+
+```bash
+rustup target add x86_64-apple-darwin
+uv python install --no-bin 3.11-macos-x86_64-none 3.14-macos-x86_64-none
+export MACOS_INTEL_PY311="$(uv python dir)/cpython-3.11-macos-x86_64-none/bin/python3"
+export MACOS_INTEL_PY314="$(uv python dir)/cpython-3.14-macos-x86_64-none/bin/python3"
+bash scripts/build_macos_release.sh
+```
+
+The script builds both native wheels and the two ARM64 server wheels. It
+checks native wheel runtime behavior on both Python versions for each
+architecture, runs the packaged server HTTP and Connect checks, and runs
+Twine. Keep the printed `target/macos-release/<commit>.<suffix>/dist`
+directory and its SHA-256 inventory. Set `MAC_DIST` to its absolute path.
+Rebuild from the tagged commit if its SHA differs, including after a merge.
+
+After the tag workflow publishes the hosted files, download its verified
+inventory. Use the exact release run ID and the directory printed above.
+Run the following from the tagged checkout with the same version and SHA.
+The first command using the publisher is a dry run.
+
+```bash
+gh run download "$TAG_RUN_ID" -n verified-candidate-inventory -D "$MAC_DIST/../hosted"
+mac_python="$MAC_DIST/../build/bin/python"
+"$mac_python" scripts/publish_macos_release.py --dist "$MAC_DIST" \
+  --hosted-manifest "$MAC_DIST/../hosted/candidate-inventory.json"
+```
+
+For publication, supply Twine credentials through the local environment
+and repeat the last command with `--publish`. The uploader checks the tag,
+both inventories, PyPI storage limits and the hosted hashes before uploading
+only missing Mac files. It rejects changed files and verifies all four hashes
+on PyPI after upload. Until that step finishes, macOS wheels for this version
+may be unavailable.
+
 ## Publication and retries
 
 Stable tag pushes publish Rust crates in dependency order, then the native engine
 and shared launcher, followed by the standalone testing package, server
-products/images, and `sparkless` API. The final job checks public PyPI inventories and
+products/images, and `sparkless` API. The final job checks the hosted PyPI inventories and
 exact hashes for every product and the engine versions on crates.io. For reused component versions, each build job downloads
 matching published files by SHA-256 before running its smoke checks; validation
 and publication therefore consume the immutable published bytes. Publishers

@@ -9,6 +9,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      test_macos:
+        description: Also run optional macOS builds and acceptance tests (dry runs only)
+        type: boolean
+        default: false
       publish_rust:
         description: Publish Rust crates from main after validation (otherwise a dry run)
         type: boolean
@@ -105,16 +109,6 @@ jobs:
             target: aarch64-unknown-linux-musl
             manylinux: auto
             args: --zig --compatibility musllinux_1_2
-          - name: macos-x86_64
-            runner: macos-15
-            target: x86_64-apple-darwin
-            manylinux: 'off'
-            args: ''
-          - name: macos-aarch64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            manylinux: 'off'
-            args: ''
           - name: windows-x86_64
             runner: windows-2022
             target: x86_64-pc-windows-msvc
@@ -125,7 +119,7 @@ jobs:
             target: aarch64-pc-windows-msvc
             manylinux: 'off'
             args: ''
-    steps:
+    steps: &native-build-steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -147,9 +141,31 @@ jobs:
           python scripts/reuse_pypi_distributions.py --directory dist --project sparkless-native --version "$version"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: sparkless-native-dist-${{ matrix.name }}
+          name: ${{ runner.os == 'macOS' && 'optional-' || '' }}sparkless-native-dist-${{ matrix.name }}
           path: dist/*.whl
           if-no-files-found: error
+
+  build-wheels-macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_macos && !inputs.publish_rust
+    name: Python wheel (${{ matrix.name }})
+    needs: [release-metadata]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-x86_64
+            runner: macos-15
+            target: x86_64-apple-darwin
+            manylinux: 'off'
+            args: ''
+          - name: macos-aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            manylinux: 'off'
+            args: ''
+    steps: *native-build-steps
 
   source-dist:
     name: Python source and Rust packages
@@ -363,18 +379,8 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.11', '3.14']
-        target: [macos-x86_64, macos-aarch64, windows-x86_64, windows-arm64]
+        target: [windows-x86_64, windows-arm64]
         include:
-          - target: macos-x86_64
-            runner: macos-15-intel
-            architecture: x64
-            platform-tag: macosx_10_12_x86_64
-            machine: x86_64
-          - target: macos-aarch64
-            runner: macos-15
-            architecture: arm64
-            platform-tag: macosx_11_0_arm64
-            machine: aarch64
           - target: windows-x86_64
             runner: windows-2022
             architecture: x64
@@ -388,7 +394,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    steps:
+    steps: &native-smoke-steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -396,7 +402,7 @@ jobs:
           architecture: ${{ matrix.architecture }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sparkless-native-dist-${{ matrix.target }}
+          name: ${{ runner.os == 'macOS' && 'optional-' || '' }}sparkless-native-dist-${{ matrix.target }}
           path: dist
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -415,6 +421,33 @@ jobs:
           python -m pip check
           python scripts/verify_wheel_runtime.py --wheel dist/sparkless_native-*.whl --api-wheel dist/sparkless-*.whl \
             --platform-tag "$PLATFORM_TAG" --machine "$MACHINE"
+
+  wheel-smoke-native-macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_macos && !inputs.publish_rust
+    name: Wheel smoke (${{ matrix.target }}, Python ${{ matrix.python-version }})
+    needs: [build-wheels-macos, source-dist]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.14']
+        target: [macos-x86_64, macos-aarch64]
+        include:
+          - target: macos-x86_64
+            runner: macos-15-intel
+            architecture: x64
+            platform-tag: macosx_10_12_x86_64
+            machine: x86_64
+          - target: macos-aarch64
+            runner: macos-15
+            architecture: arm64
+            platform-tag: macosx_11_0_arm64
+            machine: aarch64
+    defaults:
+      run:
+        shell: bash
+    steps: *native-smoke-steps
 
   server-base-manylinux-x86_64:
     name: Base server wheel (manylinux 2.28 x86_64)
@@ -541,6 +574,7 @@ jobs:
         name: duckdb-quack-fixture-owner-linux-amd64
         path: target/server-duckdb/release/examples/duckdb_quack_fixture_owner
   server-base-macos-arm64:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_macos && !inputs.publish_rust
     name: Base server wheel (macOS arm64)
     needs:
     - release-metadata
@@ -594,6 +628,7 @@ jobs:
         name: sparkless-server-base-macosx-14-0-arm64
         path: dist/base/*.whl
   server-duckdb-macos-arm64:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_macos && !inputs.publish_rust
     name: DuckDB server wheel (macOS arm64)
     needs:
     - release-metadata
@@ -800,7 +835,7 @@ jobs:
 
   server-product-consumer:
     name: ${{ matrix.product }} server install (${{ matrix.runner }})
-    needs: [build-wheels, source-dist, server-base-manylinux-x86_64, server-duckdb-manylinux-x86_64, server-base-macos-arm64, server-duckdb-macos-arm64]
+    needs: [build-wheels, source-dist, server-base-manylinux-x86_64, server-duckdb-manylinux-x86_64]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -822,29 +857,14 @@ jobs:
             wheel-artifact: sparkless-server-duckdb-manylinux-2-28-x86_64
             companion-wheel-artifact: sparkless-server-base-manylinux-2-28-x86_64
             quack-fixture: linux-amd64
-          - runner: macos-15
-            sparkless: macos-aarch64
-            server-platform: macosx-14-0-arm64
-            product: base
-            server_extras: "server connect"
-            wheel-artifact: sparkless-server-base-macosx-14-0-arm64
-            companion-wheel-artifact: sparkless-server-duckdb-macosx-14-0-arm64
-          - runner: macos-15
-            sparkless: macos-aarch64
-            server-platform: macosx-14-0-arm64
-            product: duckdb
-            server_extras: "server-duckdb connect-duckdb"
-            wheel-artifact: sparkless-server-duckdb-macosx-14-0-arm64
-            companion-wheel-artifact: sparkless-server-base-macosx-14-0-arm64
-            quack-fixture: osx-arm64
-    steps:
+    steps: &server-consumer-steps
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.11'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: sparkless-native-dist-${{ matrix.sparkless }}
+          name: ${{ runner.os == 'macOS' && 'optional-' || '' }}sparkless-native-dist-${{ matrix.sparkless }}
           path: dist
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -1141,6 +1161,33 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  server-product-consumer-macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_macos && !inputs.publish_rust
+    name: ${{ matrix.product }} server install (${{ matrix.runner }})
+    needs: [build-wheels-macos, source-dist, server-base-macos-arm64, server-duckdb-macos-arm64]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            sparkless: macos-aarch64
+            server-platform: macosx-14-0-arm64
+            product: base
+            server_extras: "server connect"
+            wheel-artifact: sparkless-server-base-macosx-14-0-arm64
+            companion-wheel-artifact: sparkless-server-duckdb-macosx-14-0-arm64
+          - runner: macos-15
+            sparkless: macos-aarch64
+            server-platform: macosx-14-0-arm64
+            product: duckdb
+            server_extras: "server-duckdb connect-duckdb"
+            wheel-artifact: sparkless-server-duckdb-macosx-14-0-arm64
+            companion-wheel-artifact: sparkless-server-base-macosx-14-0-arm64
+            quack-fixture: osx-arm64
+    steps: *server-consumer-steps
+
   release-validation-gate:
     name: Release validation acceptance gate
     if: always()
@@ -1153,8 +1200,6 @@ jobs:
       - wheel-smoke-native
       - server-base-manylinux-x86_64
       - server-duckdb-manylinux-x86_64
-      - server-base-macos-arm64
-      - server-duckdb-macos-arm64
       - server-feature-graphs
       - server-product-consumer
       - server-container
@@ -1189,12 +1234,12 @@ jobs:
           path: dist/testing
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: sparkless-server-base-*
+          name: sparkless-server-base-manylinux-2-28-x86_64
           path: dist/server-base
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: sparkless-server-duckdb-*
+          name: sparkless-server-duckdb-manylinux-2-28-x86_64
           path: dist/server-duckdb
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -1218,7 +1263,7 @@ jobs:
           python scripts/reuse_pypi_distributions.py --directory dist/server-duckdb --project sparkless-server-duckdb --version "$duckdb_version"
       - name: Verify complete wheel and source distribution inventory
         run: |
-          python3 scripts/verify_candidate_inventory.py --root . --output dist/candidate-inventory.json
+          python3 scripts/verify_candidate_inventory.py --hosted-only --root . --output dist/candidate-inventory.json
       - name: Check candidate distributions
         run: |
           python3 -m pip install twine
@@ -1732,7 +1777,7 @@ jobs:
           python scripts/verify_candidate_inventory.py --manifest candidate-inventory/candidate-inventory.json --directory public-testing --project sparkless-testing
       - name: Verify public package inventory and hashes
         run: |
-          python scripts/verify_public_release_416.py --version "${GITHUB_REF_NAME#v}" \
+          python scripts/verify_public_release_416.py --hosted-only --version "${GITHUB_REF_NAME#v}" \
             --sparkless-directory dist --testing-directory public-testing \
             --native-directory public-native \
             --connect-directory public-connect \

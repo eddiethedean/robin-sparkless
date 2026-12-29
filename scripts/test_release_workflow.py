@@ -304,8 +304,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "source-dist",
                 "server-base-manylinux-x86_64",
                 "server-duckdb-manylinux-x86_64",
-                "server-base-macos-arm64",
-                "server-duckdb-macos-arm64",
             },
         )
         consumer = "\n".join(
@@ -430,13 +428,33 @@ done
 """
         self.assertEqual(run_script(bash_32_optional_array_script).returncode, 0)
 
-    def test_every_validation_job_is_required_before_publishing(self):
+    def test_only_manual_macos_checks_are_outside_publication_gate(self):
         jobs = workflow("release.yml")["jobs"]
         gate = jobs["release-validation-gate"]
         publishers = {name for name in jobs if name.startswith("publish")}
+        optional = {
+            "build-wheels-macos",
+            "wheel-smoke-native-macos",
+            "server-product-consumer-macos",
+            "server-base-macos-arm64",
+            "server-duckdb-macos-arm64",
+        }
+        for name in optional:
+            self.assertEqual(
+                jobs[name]["if"],
+                "github.event_name == 'workflow_dispatch' && inputs.test_macos && !inputs.publish_rust",
+            )
         self.assertEqual(
-            set(gate["needs"]), set(jobs) - publishers - {"release-validation-gate"}
+            set(gate["needs"]),
+            set(jobs) - publishers - optional - {"release-validation-gate"},
         )
+        for name in gate["needs"]:
+            job = jobs[name]
+            self.assertFalse(optional.intersection(job.get("needs", [])))
+            self.assertNotIn("macos-", str(job.get("strategy", {})))
+            self.assertNotIn("macos-", job["runs-on"])
+        for name in ("release-validation-gate", "publish-sparkless"):
+            self.assertIn("--hosted-only", str(jobs[name]["steps"]))
         self.assertEqual(gate["if"], "always()")
         for name in publishers:
             publisher = jobs[name]

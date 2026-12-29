@@ -62,6 +62,23 @@ class VerifyPublicRelease416Test(unittest.TestCase):
             release_metadata("sparkless-native", "4.18.0"), "sparkless-native", "4.18.0"
         )
 
+    def test_hosted_verification_before_and_after_local_macos_upload(self):
+        project, version = "sparkless-native", "4.20.1"
+        data = release_metadata(project, version)
+        # A retry after the local upload sees the complete inventory.
+        validate_pypi_release(data, project, version, hosted_only=True)
+        data["urls"] = [
+            entry for entry in data["urls"] if "-macosx_" not in entry["filename"]
+        ]
+        validate_pypi_release(data, project, version, hosted_only=True)
+        with self.assertRaisesRegex(ValueError, "wheel platforms"):
+            validate_pypi_release(data, project, version)
+        data["urls"][0]["filename"] = (
+            "sparkless_native-4.20.1-cp311-abi3-macosx_99_0_arm64.whl"
+        )
+        with self.assertRaisesRegex(ValueError, "wheel platforms"):
+            validate_pypi_release(data, project, version, hosted_only=True)
+
     def test_component_job_can_preserve_only_its_own_platform(self):
         metadata = release_metadata("sparkless-server-bin", "4.18.0")
         contents = b"immutable published component"
