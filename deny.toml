@@ -30,6 +30,12 @@ ignore = [
     # pin-utils is pulled transitively by futures-util across the graph. RustSec marks it
     # unmaintained; there is no safe upgrade for the current dependency graph.
     "RUSTSEC-2026-0441",
+    # Maintenance notices cover all versions. Polars and Arrow require chrono
+    # and chrono-tz, and object_store requires humantime. Revisit when those
+    # upstream dependencies migrate away from the affected crates.
+    "RUSTSEC-2026-0542", # humantime
+    "RUSTSEC-2026-0543", # chrono
+    "RUSTSEC-2026-0555", # chrono-tz
 ]
 # Don't warn when ignored advisories aren't in the graph (e.g. when delta feature is off)
 unused-ignored-advisory = "allow"
@@ -61,12 +67,9 @@ ignore = true
 multiple-versions = "allow"
 wildcards = "allow"
 skip = [
-    "chrono-tz@0.10.4",
     "getrandom@0.2.17",
     "hashbrown@0.15.5",
     "windows-sys@0.59.0",
-    "phf@0.11.3",
-    "phf_shared@0.11.3",
 ]
 
 [sources]

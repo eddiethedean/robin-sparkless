@@ -47,7 +47,7 @@ num-traits = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 chrono = "0.4"
-chrono-tz = "0.9"
+chrono-tz = "0.10"
 url = "2"
 bytes = "1.11.1"
 regex = "1.12"
@@ -85,7 +85,7 @@ robin-sparkless-jdbc-polars = { version = "4.20.1", path = "../robin-sparkless-j
 
 [dev-dependencies]
 tempfile = "3"
-rusqlite = "0.32"
+rusqlite = "0.41"
 duckdb = { version = "=1.20000.1", default-features = false, features = ["bundled"] }
 polars-parquet = { version = "0.53", default-features = false, features = ["zstd"] }
 zstd = { version = "=0.14.3", default-features = false }

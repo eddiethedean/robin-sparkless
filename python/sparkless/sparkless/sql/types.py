@@ -628,7 +628,8 @@ class Row(tuple):
     def __iter__(self) -> Iterator[str]:
         # Dict-like iteration (keys). Tests often treat Row like Mapping.
         # Use row.values() / tuple(row._iter_values()) for values.
-        return iter(self.__dict__.get("_fields", []))
+        fields: List[str] = self.__dict__.get("_fields", [])
+        return iter(fields)
 
 
 class _ColumnsList(list):
