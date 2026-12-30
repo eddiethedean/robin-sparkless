@@ -10,6 +10,8 @@ import sys
 import tarfile
 import zipfile
 
+from release_inventory import platform_key
+
 PYPI_FILE_LIMIT_BYTES = 100 * 1024 * 1024
 PYPI_PROJECT_LIMIT_BYTES = 10 * 1024 * 1024 * 1024
 
@@ -150,6 +152,7 @@ def verify_distributions(
                     path.name, filename_version, version
                 )
             )
+        platform = platform_key(platform)
         if platform in wheel_platforms:
             raise ValueError("duplicate wheel platform: {}".format(platform))
         wheel_platforms.add(platform)
@@ -185,7 +188,9 @@ def verify_distributions(
                 )
             )
 
-    if platforms is not None and wheel_platforms != platforms:
+    if platforms is not None and wheel_platforms != {
+        platform_key(p) for p in platforms
+    }:
         raise ValueError(
             "wheel platforms differ: expected {}, found {}".format(
                 sorted(platforms), sorted(wheel_platforms)

@@ -419,6 +419,27 @@ pub(super) fn timestamp_cast_expr(input: Expr, strict: bool, timestamp_ntz: bool
     )
 }
 
+pub(super) fn integer_cast_expr(input: Expr, dtype: DataType, try_cast: bool) -> Expr {
+    let ansi_strict = !try_cast && crate::udf_context::get_thread_ansi_enabled();
+    let target = dtype.clone();
+    input.map_with_fmt_str(
+        move |col| {
+            crate::column::expect_col(crate::udfs::apply_string_to_int(
+                col,
+                ansi_strict,
+                target.clone(),
+                try_cast,
+            ))
+        },
+        move |_schema, field| Ok(Field::new(field.name().clone(), dtype.clone())),
+        if try_cast {
+            "try_cast_integer"
+        } else {
+            "cast_integer"
+        },
+    )
+}
+
 fn cast_impl(
     column: &Column,
     type_name: &str,
@@ -476,29 +497,21 @@ fn cast_impl(
         return Ok(Column::from_expr(expr.alias(&base_name), Some(base_name)));
     }
     if dtype == DataType::Int32 || dtype == DataType::Int64 || dtype == DataType::Int16 {
-        // Use strict_cast when expr is not a plain column (e.g. aggregate) so we get a Cast node
-        // and PySpark-style column name "CAST(sum(value) AS INT)" in groupby agg (issue #1255).
-        // Do not add an inner alias here so that user .alias("TotalScore") becomes the single
-        // top-level Alias and is preserved by disambiguate_agg_output_names (#332).
-        // PySpark parity (#1048): for plain string columns, cast returns NULL for invalid strings.
-        let is_plain_column = matches!(column.expr(), Expr::Column(_));
-        if !is_plain_column {
-            let expr = column.expr().clone().strict_cast(dtype);
-            return Ok(Column::from_expr(expr, Some(base_name)));
-        }
-        let target = dtype.clone();
-        let expr = column.expr().clone().map(
-            move |col| {
-                crate::column::expect_col(crate::udfs::apply_string_to_int(
-                    col,
-                    ansi_strict,
-                    target.clone(),
-                    try_cast,
-                ))
-            },
-            move |_schema, field| Ok(Field::new(field.name().clone(), dtype.clone())),
-        );
-        return Ok(Column::from_expr(expr.alias(&base_name), Some(base_name)));
+        let input = column.expr();
+        let expr = integer_cast_expr(input.clone(), dtype.clone(), try_cast);
+        let expr = if matches!(input, Expr::Column(_)) {
+            expr.alias(&base_name)
+        } else if input
+            .into_iter()
+            .any(|node| matches!(node, Expr::Agg(_) | Expr::Len))
+        {
+            // Keep the target type visible to aggregate naming (#1255, #332).
+            // The inner expression has already applied the cast policy.
+            expr.cast(dtype)
+        } else {
+            expr
+        };
+        return Ok(Column::from_expr(expr, Some(base_name)));
     }
     if dtype == DataType::Float64 {
         // PySpark parity (#1048, #1251): string cast to double returns NULL for invalid strings.

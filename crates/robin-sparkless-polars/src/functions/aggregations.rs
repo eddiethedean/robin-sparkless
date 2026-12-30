@@ -1,7 +1,7 @@
 //! Aggregations expression builders.
 
 use super::imports::*;
-use super::numeric::timestamp_cast_expr;
+use super::numeric::{integer_cast_expr, timestamp_cast_expr};
 
 pub(crate) struct DecimalPrefixExtrema {
     len: usize,
@@ -137,6 +137,18 @@ pub fn count(col: &Column) -> Column {
     };
     let mut c = Column::from_expr(expr, Some(name));
     c.source_for_running_count = Some(col.name().to_string());
+    // A window needs one value per row, even for a scalar. Repeat the
+    // evaluated operand so a cast that produced NULL still contributes zero.
+    if is_star || is_scalar_literal {
+        let value = if is_star {
+            lit(1i32)
+        } else {
+            col.expr().clone()
+        };
+        c.count_operand = Some(polars::prelude::repeat(value, len()));
+    } else if !matches!(col.expr(), Expr::Column(_)) {
+        c.count_operand = Some(col.expr().clone());
+    }
     c
 }
 
@@ -188,7 +200,7 @@ pub fn sum(col: &Column) -> Column {
     c
 }
 
-fn integral_literal_decimal_type(expression: &Expr) -> Option<DataType> {
+pub(crate) fn integral_literal_digits(expression: &Expr) -> Option<usize> {
     let column = Column::from_expr(expression.clone(), None);
     let value = match column.value_preserving_literal_value()? {
         LiteralValue::Dyn(polars_plan::prelude::DynLiteralValue::Int(value)) => *value,
@@ -198,7 +210,11 @@ fn integral_literal_decimal_type(expression: &Expr) -> Option<DataType> {
         _ => return None,
     };
     let precision = value.unsigned_abs().to_string().len();
-    (precision <= 38).then_some(DataType::Decimal(precision, 0))
+    (precision <= 38).then_some(precision)
+}
+
+fn integral_literal_decimal_type(expression: &Expr) -> Option<DataType> {
+    integral_literal_digits(expression).map(|p| DataType::Decimal(p, 0))
 }
 
 /// Bind runtime-dependent expressions to the configuration of the plan being analyzed.
@@ -220,6 +236,24 @@ pub(crate) fn bind_runtime_config(expr: Expr, schema: &Schema) -> PolarsResult<E
                     input[0].clone(),
                     fmt_str.as_str().starts_with("cast_"),
                     fmt_str.as_str().ends_with("_ntz"),
+                ));
+            }
+            if fmt_str.as_str() == "cast_integer" && input.len() == 1 {
+                let dtype = expr.to_field(schema)?.dtype().clone();
+                return Ok(integer_cast_expr(input[0].clone(), dtype, false));
+            }
+            if fmt_str.as_str() == "unary_overflow_guard" && input.len() == 1 {
+                return Ok(crate::column::unary_overflow_guard(
+                    input[0].clone(),
+                    ansi_enabled,
+                ));
+            }
+            if matches!(fmt_str.as_str(), "pyspark_mod" | "pyspark_pmod") && input.len() == 2 {
+                return Ok(crate::column::pyspark_mod_expr(
+                    input[0].clone(),
+                    input[1].clone(),
+                    ansi_enabled,
+                    fmt_str.as_str() == "pyspark_pmod",
                 ));
             }
             if let Some(op) =

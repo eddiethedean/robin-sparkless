@@ -185,7 +185,13 @@ pub fn read_jdbc_to_polars(
 
 #[allow(dead_code)] // Used by builds that enable only a subset of database drivers.
 fn missing_feature(operation: &str, driver: &str, feature: &str) -> EngineError {
+    // The public crates expose different feature names than this adapter.
+    let public_feature = match feature {
+        "postgres" => "jdbc".to_owned(),
+        "sqlite" => "sqlite".to_owned(),
+        other => format!("jdbc_{other}"),
+    };
     EngineError::invalid_input(format!(
-        "JDBC {operation}: {driver} URL/driver requires the '{feature}' feature"
+        "JDBC {operation}: {driver} URL/driver requires the '{public_feature}' feature on robin-sparkless ('{feature}' on robin-sparkless-jdbc-polars)"
     ))
 }

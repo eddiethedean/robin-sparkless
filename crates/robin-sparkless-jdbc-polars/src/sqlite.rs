@@ -185,11 +185,7 @@ pub(crate) fn read_jdbc_sqlite(opts: &JdbcOptions) -> Result<PlDataFrame, Engine
         .prepare(&sql)
         .map_err(|e| EngineError::sql(format!("JDBC read (SQLite): prepare failed: {e}")))?;
 
-    let column_names: Vec<String> = stmt
-        .column_names()
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
+    let column_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let ncols = column_names.len();
     // SQLite does not expose declared types through rusqlite's Statement API. For
     // table reads and simple SELECT queries, obtain them from the source table so

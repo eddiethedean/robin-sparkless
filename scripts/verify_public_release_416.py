@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from release_inventory import macos_wheel_names, platform_key
 
 VERSION = "4.16.0"
 PYPI_PLATFORMS = {
@@ -186,6 +187,8 @@ def validate_pypi_release(
     project: str,
     version: str = VERSION,
     local_directory: Path | None = None,
+    *,
+    hosted_only: bool = False,
 ) -> None:
     if data.get("info", {}).get("version") != version:
         raise ValueError("{} does not report version {}".format(project, version))
@@ -202,6 +205,8 @@ def validate_pypi_release(
         inventory_version = "4.18.0"
     elif version.startswith("4.19."):
         inventory_version = "4.19.0"
+    elif version.startswith("4.20."):
+        inventory_version = "4.20.0"
     else:
         inventory_version = version
     try:
@@ -215,9 +220,19 @@ def validate_pypi_release(
         raise ValueError(
             "no PyPI platform inventory is recorded for {} {}".format(project, version)
         ) from error
+    if hosted_only and project == "sparkless-native":
+        expected_platforms = {
+            p for p in expected_platforms if not p.startswith("macosx_")
+        }
     wheel_platforms = set()
     sdist_count = 0
-    files = data.get("urls", [])
+    # A tag workflow can be retried after the independent local upload.
+    local_macos = macos_wheel_names(project, version) if hosted_only else set()
+    files = [
+        entry
+        for entry in data.get("urls", [])
+        if entry.get("filename") not in local_macos
+    ]
     for entry in files:
         filename = entry.get("filename", "")
         digest = entry.get("digests", {}).get("sha256", "")
@@ -227,13 +242,13 @@ def validate_pypi_release(
             fields = filename[:-4].split("-")
             if len(fields) != 5:
                 raise ValueError("{} is not a valid wheel filename".format(filename))
-            wheel_platforms.add(fields[-1])
+            wheel_platforms.add(platform_key(fields[-1]))
         elif filename.endswith(".tar.gz"):
             sdist_count += 1
         else:
             raise ValueError("unexpected PyPI distribution: {}".format(filename))
 
-    if wheel_platforms != expected_platforms:
+    if wheel_platforms != {platform_key(p) for p in expected_platforms}:
         raise ValueError(
             "{} wheel platforms differ: expected {}, found {}".format(
                 project, sorted(expected_platforms), sorted(wheel_platforms)
@@ -309,6 +324,8 @@ def verify_public_release(
     engine_version: str | None = None,
     product_directories: dict[str, Path] | None = None,
     testing_directory: Path | None = None,
+    *,
+    hosted_only: bool = False,
 ) -> None:
     component_version = engine_version or version
     is_split_graph = tuple(map(int, version.split("."))) >= (4, 19, 0)
@@ -340,6 +357,7 @@ def verify_public_release(
                 project,
                 version=project_version,
                 local_directory=local_directory,
+                hosted_only=hosted_only,
             )
 
         _retry(check_pypi)
@@ -370,9 +388,15 @@ def verify_public_release(
                     for path in local_directory.iterdir()
                     if path.is_file() and not path.name.endswith(".publish.attestation")
                 }
+                local_macos = (
+                    macos_wheel_names(project, component_version)
+                    if hosted_only
+                    else set()
+                )
                 published_hashes = {
                     item.get("filename", ""): item.get("digests", {}).get("sha256", "")
                     for item in data.get("urls", [])
+                    if item.get("filename") not in local_macos
                 }
                 if not local_hashes or local_hashes != published_hashes:
                     raise ValueError(
@@ -408,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server-base-directory", type=Path)
     parser.add_argument("--server-duckdb-directory", type=Path)
     parser.add_argument("--engine-version")
+    parser.add_argument("--hosted-only", action="store_true")
     args = parser.parse_args(argv)
     is_split_graph = tuple(map(int, args.version.split("."))) >= (4, 19, 0)
     if is_split_graph:
@@ -447,6 +472,7 @@ def main(argv: list[str] | None = None) -> int:
             args.engine_version,
             product_directories,
             testing_directory=args.testing_directory,
+            hosted_only=args.hosted_only,
         )
     except (OSError, RuntimeError, ValueError, urllib.error.URLError) as error:
         print("public release verification failed: {}".format(error))

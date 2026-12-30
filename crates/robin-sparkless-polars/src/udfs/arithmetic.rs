@@ -4,7 +4,7 @@ use super::*;
 
 /// PySpark-style addition for Python Column + operator.
 /// For string inputs, PySpark treats + as numeric addition: non-numeric strings become null.
-/// Decimal and integral inputs take the exact decimal path; other values use Float64 parsing.
+/// Decimal and integral inputs retain their precision; other values use Float64 parsing.
 pub fn apply_pyspark_add(columns: &mut [Column]) -> PolarsResult<Option<Column>> {
     apply_pyspark_add_with_precision_loss(
         columns,
@@ -18,7 +18,7 @@ pub(crate) fn apply_pyspark_add_with_precision_loss(
     ansi_enabled: bool,
     allow_precision_loss: bool,
 ) -> PolarsResult<Option<Column>> {
-    if let Some(output) = pyspark_decimal_binary_arith(
+    if let Some(output) = pyspark_exact_binary_arith(
         columns,
         "pyspark_add",
         crate::decimal_arithmetic::BinaryOp::Add,
@@ -44,7 +44,7 @@ pub(crate) fn apply_pyspark_subtract_with_precision_loss(
     ansi_enabled: bool,
     allow_precision_loss: bool,
 ) -> PolarsResult<Option<Column>> {
-    if let Some(output) = pyspark_decimal_binary_arith(
+    if let Some(output) = pyspark_exact_binary_arith(
         columns,
         "pyspark_subtract",
         crate::decimal_arithmetic::BinaryOp::Subtract,
@@ -70,7 +70,7 @@ pub(crate) fn apply_pyspark_multiply_with_precision_loss(
     ansi_enabled: bool,
     allow_precision_loss: bool,
 ) -> PolarsResult<Option<Column>> {
-    if let Some(output) = pyspark_decimal_binary_arith(
+    if let Some(output) = pyspark_exact_binary_arith(
         columns,
         "pyspark_multiply",
         crate::decimal_arithmetic::BinaryOp::Multiply,
@@ -104,7 +104,7 @@ pub(crate) fn apply_pyspark_divide_with_precision_loss(
         ));
     }
 
-    if let Some(output) = pyspark_decimal_binary_arith(
+    if let Some(output) = pyspark_exact_binary_arith(
         columns,
         "pyspark_divide",
         crate::decimal_arithmetic::BinaryOp::Divide,
@@ -159,7 +159,89 @@ pub(crate) fn apply_pyspark_divide_with_precision_loss(
 
 /// PySpark-style modulo with string/number coercion for Python Column operators.
 pub fn apply_pyspark_mod(columns: &mut [Column]) -> PolarsResult<Option<Column>> {
-    pyspark_binary_arith(columns, "pyspark_mod", |a, b| a % b)
+    apply_pyspark_mod_with_ansi(
+        columns,
+        crate::udf_context::get_thread_ansi_enabled(),
+        false,
+        [None; 2],
+    )
+}
+
+/// Positive modulus with Spark's signed-divisor semantics.
+pub fn apply_pmod(columns: &mut [Column]) -> PolarsResult<Option<Column>> {
+    apply_pyspark_mod_with_ansi(
+        columns,
+        crate::udf_context::get_thread_ansi_enabled(),
+        true,
+        [None; 2],
+    )
+}
+
+pub(crate) fn apply_pyspark_mod_with_ansi(
+    columns: &mut [Column],
+    ansi_enabled: bool,
+    positive: bool,
+    literal_digits: [Option<usize>; 2],
+) -> PolarsResult<Option<Column>> {
+    fn remainder<T: num_traits::Zero>(
+        pair: (Option<T>, Option<T>),
+        ansi_enabled: bool,
+        rem: impl FnOnce(T, T) -> T,
+    ) -> PolarsResult<Option<T>> {
+        match pair {
+            (Some(_), Some(b)) if b.is_zero() => {
+                if ansi_enabled {
+                    polars_bail!(ComputeError: "[REMAINDER_BY_ZERO] remainder by zero");
+                }
+                Ok(None)
+            }
+            (Some(a), Some(b)) => Ok(Some(rem(a, b))),
+            _ => Ok(None),
+        }
+    }
+
+    if columns.len() < 2 {
+        polars_bail!(ComputeError: "pyspark_mod needs two columns");
+    }
+    let a = std::mem::take(&mut columns[0]).take_materialized_series();
+    let b = std::mem::take(&mut columns[1]).take_materialized_series();
+    let (a, b) = broadcast_binary_inputs(a, b, "pyspark_mod")?;
+    let name = a.name().clone();
+    let out = if let Some(dtype) =
+        crate::decimal_arithmetic::remainder_type(a.dtype(), b.dtype(), literal_digits)
+    {
+        crate::decimal_arithmetic::remainder(&a, &b, &dtype, positive, ansi_enabled)?
+    } else if let Some(dtype) = crate::column::pyspark_integer_type(a.dtype(), b.dtype()) {
+        // Spark's remainder follows the dividend's sign. MIN % -1 is zero.
+        let a = a.cast(&DataType::Int64)?;
+        let b = b.cast(&DataType::Int64)?;
+        let values = a
+            .i64()?
+            .into_iter()
+            .zip(b.i64()?)
+            .map(|pair| {
+                remainder(pair, ansi_enabled, |a, b| {
+                    let r = a.wrapping_rem(b);
+                    if positive && r < 0 && b > 0 { r + b } else { r }
+                })
+            })
+            .collect::<PolarsResult<Int64Chunked>>()?;
+        values.into_series().cast(&dtype)?
+    } else {
+        let a = series_to_f64_pyspark(&a, "pyspark_mod")?;
+        let b = series_to_f64_pyspark(&b, "pyspark_mod")?;
+        a.into_iter()
+            .zip(&b)
+            .map(|pair| {
+                remainder(pair, ansi_enabled, |a, b| {
+                    let r = a % b;
+                    if positive && r < 0.0 { (r + b) % b } else { r }
+                })
+            })
+            .collect::<PolarsResult<Float64Chunked>>()?
+            .into_series()
+    };
+    Ok(Some(Column::new(name, out)))
 }
 
 /// try_add: returns null on overflow.
@@ -433,7 +515,7 @@ pub(crate) fn apply_ansi_divide_with_precision_loss(
             "ansi_divide needs two columns".into(),
         ));
     }
-    if let Some(output) = pyspark_decimal_binary_arith(
+    if let Some(output) = pyspark_exact_binary_arith(
         columns,
         "ansi_divide",
         crate::decimal_arithmetic::BinaryOp::Divide,
@@ -447,8 +529,8 @@ pub(crate) fn apply_ansi_divide_with_precision_loss(
     let b_s = std::mem::take(&mut columns[1]).take_materialized_series();
     let (a_s, b_s) = broadcast_binary_inputs(a_s, b_s, "ansi_divide")?;
     let (ca_a, ca_b) = binary_series_f64(&a_s, &b_s, "ansi_divide")?;
-    for ob in ca_b.iter().flatten() {
-        if ob == 0.0 {
+    for (a, b) in ca_a.iter().zip(&ca_b) {
+        if a.is_some() && b == Some(0.0) {
             return Err(PolarsError::ComputeError(
                 "[DIVIDE_BY_ZERO] division by zero. Use 'try_divide' to tolerate divide-by-zero and return NULL instead. If necessary set spark.sql.ansi.enabled to \"false\" to bypass this error.".into(),
             ));

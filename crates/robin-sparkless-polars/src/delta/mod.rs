@@ -1853,31 +1853,32 @@ async fn delta_schema_from_frame(
 }
 
 #[cfg(feature = "delta")]
-fn resolve_delta_null_columns(
+fn resolve_delta_write_columns(
     df: &polars::prelude::DataFrame,
     existing_schema: &deltalake::kernel::StructType,
+    catalog_append: bool,
 ) -> Result<polars::prelude::DataFrame, PolarsError> {
     use polars::prelude::{DataType, IntoLazy, col};
 
-    let input_schema = df.schema();
-    let expressions = input_schema
-        .iter()
-        .filter_map(|(name, dtype)| {
-            if dtype != &DataType::Null {
-                return None;
-            }
-            existing_schema
-                .fields()
-                .find(|field| delta_names_equal(&field.name, name.as_str()))
-                .map(|field| {
-                    delta_schema_type_to_polars(&field.data_type).map(|target_dtype| {
-                        col(name.as_str())
-                            .strict_cast(target_dtype)
-                            .alias(name.as_str())
-                    })
-                })
-        })
-        .collect::<Result<Vec<_>, PolarsError>>()?;
+    let mut expressions = Vec::new();
+    for (name, dtype) in df.schema().iter() {
+        if dtype != &DataType::Null && !(catalog_append && dtype.is_signed_integer()) {
+            continue;
+        }
+        let Some(field) = existing_schema
+            .fields()
+            .find(|field| delta_names_equal(&field.name, name.as_str()))
+        else {
+            continue;
+        };
+        let target = delta_schema_type_to_polars(&field.data_type)?;
+        // saveAsTable assigns by name. Inferred Python integers are BIGINT
+        // even for an INT target. Check the values before schema comparison
+        // and before staging any data files. Keep other type checks intact.
+        if dtype == &DataType::Null || (target.is_signed_integer() && dtype != &target) {
+            expressions.push(col(name.as_str()).strict_cast(target).alias(name.as_str()));
+        }
+    }
 
     if expressions.is_empty() {
         return Ok(df.clone());
@@ -2723,7 +2724,7 @@ pub fn write_delta_with_save_options_and_logical_map_paths(
             overwrite_schema,
             partition_by,
             logical_map_paths,
-            ignore_existing_path: true,
+            catalog_write: false,
         },
     )
 }
@@ -2748,7 +2749,7 @@ pub(crate) fn write_delta_with_save_options_and_logical_map_paths_for_catalog(
             overwrite_schema,
             partition_by,
             logical_map_paths,
-            ignore_existing_path: false,
+            catalog_write: true,
         },
     )
 }
@@ -2760,7 +2761,7 @@ struct DeltaWriteConfig<'a> {
     overwrite_schema: bool,
     partition_by: &'a [String],
     logical_map_paths: &'a [String],
-    ignore_existing_path: bool,
+    catalog_write: bool,
 }
 
 #[cfg(feature = "delta")]
@@ -2769,20 +2770,13 @@ fn write_delta_with_save_options_and_logical_map_paths_impl(
     path: impl AsRef<Path>,
     config: DeltaWriteConfig<'_>,
 ) -> Result<(), PolarsError> {
-    let DeltaWriteConfig {
-        save_mode,
-        merge_schema,
-        overwrite_schema,
-        partition_by,
-        logical_map_paths,
-        ignore_existing_path,
-    } = config;
+    let save_mode = config.save_mode;
     let normalized = normalize_delta_path(path.as_ref())?;
     let path = robin_sparkless_core::maybe_confine_files_path(&normalized).map_err(|e| {
         PolarsError::InvalidOperation(format!("write_delta path confinement: {e}").into())
     })?;
     let path = path.as_path();
-    if save_mode == crate::dataframe::SaveMode::Ignore && ignore_existing_path {
+    if save_mode == crate::dataframe::SaveMode::Ignore && !config.catalog_write {
         match std::fs::symlink_metadata(path) {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2819,15 +2813,7 @@ fn write_delta_with_save_options_and_logical_map_paths_impl(
             name.to_string_lossy(),
             rand::random::<u64>()
         ));
-        let staged = write_delta_with_save_options_inner(
-            df,
-            &staging,
-            save_mode,
-            merge_schema,
-            overwrite_schema,
-            partition_by,
-            logical_map_paths,
-        );
+        let staged = write_delta_with_save_options_inner(df, &staging, config);
         if let Err(error) = staged {
             let _ = remove_delta_path(&staging);
             return Err(error);
@@ -2839,15 +2825,7 @@ fn write_delta_with_save_options_and_logical_map_paths_impl(
         return Ok(());
     }
 
-    write_delta_with_save_options_inner(
-        df,
-        path,
-        save_mode,
-        merge_schema,
-        overwrite_schema,
-        partition_by,
-        logical_map_paths,
-    )
+    write_delta_with_save_options_inner(df, path, config)
 }
 
 #[cfg(feature = "delta")]
@@ -2913,12 +2891,16 @@ fn replace_delta_path_with_staged(path: &Path, staging: &Path) -> Result<(), Pol
 fn write_delta_with_save_options_inner(
     df: &polars::prelude::DataFrame,
     path: &Path,
-    save_mode: crate::dataframe::SaveMode,
-    merge_schema: bool,
-    overwrite_schema: bool,
-    partition_by: &[String],
-    logical_map_paths: &[String],
+    config: DeltaWriteConfig<'_>,
 ) -> Result<(), PolarsError> {
+    let DeltaWriteConfig {
+        save_mode,
+        merge_schema,
+        overwrite_schema,
+        partition_by,
+        logical_map_paths,
+        catalog_write,
+    } = config;
     use futures::TryStreamExt;
     use std::fs;
     use tokio::runtime::Runtime;
@@ -3017,14 +2999,18 @@ fn write_delta_with_save_options_inner(
                     ));
                 }
                 let input_to_resolve = df.clone();
-                let schema_for_null_columns = existing_schema.clone();
+                let schema_for_write_columns = existing_schema.clone();
                 let resolved_df = tokio::task::spawn_blocking(move || {
-                    resolve_delta_null_columns(&input_to_resolve, &schema_for_null_columns)
+                    resolve_delta_write_columns(
+                        &input_to_resolve,
+                        &schema_for_write_columns,
+                        catalog_write && save_mode == crate::dataframe::SaveMode::Append,
+                    )
                 })
                 .await
                 .map_err(|e| {
                     PolarsError::ComputeError(
-                        format!("write_delta: resolve null input columns: {e}").into(),
+                        format!("write_delta: resolve input columns: {e}").into(),
                     )
                 })??;
                 let mut incoming_map_paths = logical_map_paths.to_vec();

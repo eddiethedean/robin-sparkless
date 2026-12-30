@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,7 @@ NATIVE_PLATFORMS = frozenset(
 SERVER_PLATFORMS = frozenset({"manylinux_2_28_x86_64", "macosx_14_0_arm64"})
 
 
-def distribution_specs(
+def _all_distributions(
     api_version: str, engine_version: str
 ) -> tuple[DistributionSpec, ...]:
     """Return the complete, ordered Python release inventory."""
@@ -88,3 +88,46 @@ def distribution_specs(
             platforms=frozenset({"any"}),
         ),
     )
+
+
+def distribution_specs(
+    api_version: str, engine_version: str, *, scope: str = "all"
+) -> tuple[DistributionSpec, ...]:
+    """Partition the complete inventory without relaxing any platform checks."""
+    specs = _all_distributions(api_version, engine_version)
+    if scope == "all":
+        return specs
+    if scope not in {"macos", "hosted"}:
+        raise ValueError(f"unknown distribution scope: {scope}")
+    selected = []
+    for spec in specs:
+        platforms = frozenset(
+            tag
+            for tag in spec.platforms
+            if tag.startswith("macosx_") == (scope == "macos")
+        )
+        if platforms:
+            selected.append(
+                replace(
+                    spec,
+                    platforms=platforms,
+                    wheels=len(platforms),
+                    sdists=0 if scope == "macos" else spec.sdists,
+                )
+            )
+    return tuple(selected)
+
+
+def macos_wheel_names(project: str, version: str) -> set[str]:
+    abi = "cp311-abi3" if project == "sparkless-native" else "py3-none"
+    return {
+        f"{project.replace('-', '_')}-{version}-{abi}-{platform}.whl"
+        for spec in distribution_specs(version, version, scope="macos")
+        if spec.project == project
+        for platform in spec.platforms
+    }
+
+
+def platform_key(tag: str) -> str:
+    """Compare compressed wheel tags independently of the build tool's ordering."""
+    return ".".join(sorted(tag.split(".")))

@@ -337,29 +337,20 @@ pub(super) fn parse_str_to_date(s: &str) -> Option<chrono::NaiveDate> {
         })
 }
 
-/// Parse string to integer (Spark parity). Empty/whitespace/invalid -> None. Otherwise parse as i64.
-/// #983: Also accept float-like strings (e.g. "3.14", "3.0") and truncate to int (PySpark cast str->int).
+/// Legacy casts discard a decimal fraction (#983). Parse the integer part
+/// directly so values near the BIGINT limits never round through f64.
 pub(super) fn parse_str_to_int(s: &str) -> Option<i64> {
     let s = s.trim();
-    if s.is_empty() {
+    let Some((whole, fraction)) = s.split_once('.') else {
+        return s.parse().ok();
+    };
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse::<i64>()
-        .ok()
-        .or_else(|| s.parse::<f64>().ok().and_then(f64_to_int_trunc))
-}
-
-/// Truncate f64 to i64 for cast; None if out of range or NaN/Inf.
-fn f64_to_int_trunc(f: f64) -> Option<i64> {
-    if f.is_nan() || f.is_infinite() {
-        return None;
+    if matches!(whole, "" | "+" | "-") {
+        return Some(0);
     }
-    let truncated = f.trunc();
-    if truncated >= i64::MIN as f64 && truncated <= i64::MAX as f64 {
-        Some(truncated as i64)
-    } else {
-        None
-    }
+    whole.parse().ok()
 }
 
 pub(super) fn cast_decimal_to_integer(

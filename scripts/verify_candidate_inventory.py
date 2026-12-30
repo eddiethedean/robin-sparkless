@@ -32,13 +32,18 @@ def _versions(root: Path) -> tuple[str, str]:
 
 
 def build_candidate_inventory(
-    root: Path, source_revision: str | None = None
+    root: Path,
+    source_revision: str | None = None,
+    *,
+    scope: str = "all",
+    dist: Path | None = None,
 ) -> dict[str, Any]:
     root = root.resolve()
     api_version, engine_version = _versions(root)
-    specs = distribution_specs(api_version, engine_version)
+    specs = distribution_specs(api_version, engine_version, scope=scope)
+    dist = dist or root / "dist"
     expected_directories = {spec.directory for spec in specs}
-    dist_entries = list((root / "dist").iterdir())
+    dist_entries = list(dist.iterdir())
     unexpected_root_entries = [
         entry.name
         for entry in dist_entries
@@ -58,7 +63,7 @@ def build_candidate_inventory(
 
     distributions: dict[str, Any] = {}
     for spec in specs:
-        directory = root / "dist" / spec.directory
+        directory = dist / spec.directory
         if any(not item.is_file() for item in directory.iterdir()):
             raise ValueError(
                 f"{spec.project} distribution directory contains a non-file entry"
@@ -191,6 +196,15 @@ def verify_published_inputs(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--hosted-only", dest="scope", action="store_const", const="hosted"
+    )
+    scope.add_argument(
+        "--macos-only", dest="scope", action="store_const", const="macos"
+    )
+    parser.set_defaults(scope="all")
+    parser.add_argument("--dist", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--directory", type=Path)
@@ -210,8 +224,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.directory is not None or args.project:
             parser.error("--directory and --project are only used with --manifest")
-        inventory = build_candidate_inventory(args.root)
-        output = args.output or args.root / "dist" / "candidate-inventory.json"
+        dist = args.dist or args.root / "dist"
+        inventory = build_candidate_inventory(args.root, scope=args.scope, dist=dist)
+        output = args.output or dist / "candidate-inventory.json"
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(inventory, indent=2, sort_keys=True) + "\n")
     except (

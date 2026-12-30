@@ -14,17 +14,20 @@ import sys
 import tempfile
 import zipfile
 
+from release_inventory import platform_key
+
 
 def _check_wheel(
     wheel: Path, expected_tag: str, expected_machine: str
 ) -> tuple[str, str]:
     if not wheel.is_file() or wheel.suffix != ".whl":
         raise ValueError("wheel path does not name a local wheel: {}".format(wheel))
-    if "cp311-abi3" not in wheel.name:
+    fields = wheel.stem.split("-")
+    if len(fields) != 5 or fields[2:4] != ["cp311", "abi3"]:
         raise ValueError(
             "release wheel must use the cp311-abi3 tag: {}".format(wheel.name)
         )
-    if expected_tag not in wheel.name:
+    if platform_key(fields[-1]) != platform_key(expected_tag):
         raise ValueError(
             "wheel {} does not contain its expected platform tag {}".format(
                 wheel.name, expected_tag

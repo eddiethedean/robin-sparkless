@@ -30,6 +30,14 @@ def test_issue_1524_delta_saveastable_empty_dataframe_creates_table_then_append_
         df1 = spark.createDataFrame([(1, "a")], ["id", "name"])
         df1.write.format("delta").mode("append").saveAsTable(table)
         assert spark.table(table).count() == 1
+        assert spark.table(table).schema["id"].dataType.simpleString() == "int"
+
+        # Inferred BIGINT values must fit the existing INT column. Reject
+        # the whole append if even one value would overflow.
+        invalid = spark.createDataFrame([(2, "b"), (2**31, "c")], ["id", "name"])
+        with pytest.raises(Exception, match="2147483648|CAST_OVERFLOW"):
+            invalid.write.format("delta").mode("append").saveAsTable(table)
+        assert [row.id for row in spark.table(table).collect()] == [1]
     finally:
         try:
             spark.stop()

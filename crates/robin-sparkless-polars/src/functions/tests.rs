@@ -100,6 +100,18 @@ fn cast_string_and_float_columns_to_smallint() {
     assert_eq!(cast_floats.dtype(), &DataType::Int16);
     assert_eq!(
         cast_floats.i16().unwrap().into_iter().collect::<Vec<_>>(),
+        vec![Some(12), Some(-25536), None]
+    );
+    let tried = crate::udfs::apply_string_to_int(
+        floats.clone().into_column(),
+        false,
+        DataType::Int16,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        tried.i16().unwrap().into_iter().collect::<Vec<_>>(),
         vec![Some(12), None, None]
     );
     assert!(

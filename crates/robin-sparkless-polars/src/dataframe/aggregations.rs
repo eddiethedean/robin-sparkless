@@ -27,10 +27,18 @@ fn pyspark_style_cast_agg_name(expr: &Expr) -> Option<(String, String)> {
         return None;
     };
     // Use PySpark-style agg name (e.g. "avg(value)") when cast wraps an aggregation; otherwise expr_output_name.
-    let inner_name = parse_pivot_agg_expr(cast_inner.as_ref())
+    let cast_inner = match cast_inner.as_ref() {
+        Expr::AnonymousFunction { input, fmt_str, .. }
+            if matches!(fmt_str.as_str(), "cast_integer" | "try_cast_integer") =>
+        {
+            input.first()?
+        }
+        inner => inner,
+    };
+    let inner_name = parse_pivot_agg_expr(cast_inner)
         .map(|(alias, _, _)| alias)
         .unwrap_or_else(|| {
-            polars_plan::utils::expr_output_name(cast_inner.as_ref())
+            polars_plan::utils::expr_output_name(cast_inner)
                 .map(|s| s.to_string())
                 .unwrap_or_else(|_| "?".to_string())
         });

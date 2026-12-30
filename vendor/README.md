@@ -11,10 +11,13 @@ release: `polars-arrow` 0.53.0, `polars-parquet` 0.53.0, `parquet` 57.2.0, and
 `parquet` 58.3.0. Keep source changes limited to dependency compatibility and
 document the upstream versions when refreshing these copies.
 
-Python source releases must use the PEP 517 backend in `python/_sparkless_build.py`;
-it includes these patch sources and prepares the extracted workspace lockfile.
-Direct `maturin sdist` omits the patch directories. Release CI checks a fresh
-extraction with `scripts/verify_release_source.py`.
+Python source releases use the PEP 517 backend in
+`python/native/_sparkless_build.py`. It includes these patch sources and prepares
+the extracted workspace lockfile.
+Direct `maturin sdist` omits the patch directories. Before updating the Maturin
+pin in `python/native/pyproject.toml`, build the source archive with
+`python -m build --sdist python/native` and verify a fresh extraction with
+`python scripts/verify_release_source.py python/native/dist/*.tar.gz`.
 
 These root patches do not propagate to downstream crates.io consumers. Fixed
 published dependencies or distributable forks remain a separate Rust release

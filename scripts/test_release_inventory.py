@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 
+from publish_macos_release import pending_files
 from release_inventory import distribution_specs
 from verify_candidate_inventory import (
     build_candidate_inventory,
@@ -90,6 +91,54 @@ class ReleaseInventoryTests(unittest.TestCase):
                 }
             ),
         )
+
+    def test_hosted_and_local_inventories_partition_every_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._candidate_root(root)
+            revision = "1" * 40
+            full = build_candidate_inventory(root, revision)
+            local = root / "macos"
+            for path in (root / "dist").glob("*/*-macosx_*.whl"):
+                destination = local / path.parent.name
+                destination.mkdir(parents=True, exist_ok=True)
+                path.rename(destination / path.name)
+            with self.assertRaises(ValueError):
+                build_candidate_inventory(root, revision)
+            hosted = build_candidate_inventory(root, revision, scope="hosted")
+            mac = build_candidate_inventory(root, revision, scope="macos", dist=local)
+
+            def names(manifest):
+                return {
+                    item["name"]
+                    for spec in manifest["distributions"].values()
+                    for item in spec["files"]
+                }
+
+            self.assertEqual(len(names(mac)), 4)
+            self.assertEqual(names(full), names(hosted) | names(mac))
+            self.assertFalse(names(hosted) & names(mac))
+            for project, component in mac["distributions"].items():
+                other = hosted["distributions"][project]
+                public = {item["name"]: item["sha256"] for item in other["files"]}
+                missing = pending_files(other, component, project, public)
+                self.assertEqual(
+                    missing, sorted(item["name"] for item in component["files"])
+                )
+                with self.assertRaisesRegex(ValueError, "incomplete"):
+                    pending_files(other, component, project, {})
+                for item in component["files"]:
+                    public[item["name"]] = item["sha256"]
+                self.assertEqual(pending_files(other, component, project, public), [])
+                public[missing[0]] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    pending_files(other, component, project, public)
+            for directory, scope in [(local, "macos"), (root / "dist", "hosted")]:
+                next((directory / "native").glob("*.whl")).unlink()
+                with self.assertRaisesRegex(ValueError, "wheels"):
+                    build_candidate_inventory(
+                        root, revision, scope=scope, dist=directory
+                    )
 
     def test_publisher_accepts_the_exact_verified_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:

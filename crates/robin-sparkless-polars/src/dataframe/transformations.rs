@@ -766,6 +766,37 @@ pub fn filter(
     Ok(super::DataFrame::from_lazy_with_options(lf, case_sensitive))
 }
 
+/// Evaluate each ordered partition as a window expression so both select
+/// and withColumn can consume RANGE counts, including computed operands.
+pub(crate) fn range_count_expr(order: Expr, input: Expr, start: i64, end: i64) -> Expr {
+    order.apply_many(
+        move |columns| {
+            let mut order = columns[0].clone();
+            let mut values = columns[1].clone();
+            order.rename("order".into());
+            values.rename("value".into());
+            let partition = polars::prelude::DataFrame::new_infer_height(vec![order, values])?;
+            compute_range_window_series(
+                &partition,
+                &[],
+                "order",
+                "value",
+                start,
+                end,
+                RangeWindowAgg::Count,
+            )
+            .map(Into::into)
+        },
+        &[input],
+        |_, fields| {
+            Ok(polars::prelude::Field::new(
+                fields[0].name().clone(),
+                DataType::Int64,
+            ))
+        },
+    )
+}
+
 /// Compute RANGE BETWEEN window aggregate on a DataFrame already sorted by (partition_by, order_by).
 /// Returns a Series of the same length. start/end are in same units as order column (e.g. i64); unbounded = i64::MIN/i64::MAX.
 fn compute_range_window_series(
@@ -796,7 +827,6 @@ fn compute_range_window_series(
 
     let n = sorted_df.height();
     let mut windows = vec![None; n];
-    let mut has_order_value = vec![false; n];
     let mut idx = 0usize;
 
     let part_series: Vec<Series> = if partition_by.is_empty() {
@@ -851,7 +881,6 @@ fn compute_range_window_series(
                 let Some(value) = value else {
                     continue;
                 };
-                has_order_value[part_start + i] = true;
                 let low = start_offset.as_ref().map(|offset| &value + offset);
                 let high = end_offset.as_ref().map(|offset| &value + offset);
                 while left < ordered_values.len()
@@ -895,7 +924,6 @@ fn compute_range_window_series(
                 let Some(v) = order_slice[i] else {
                     continue;
                 };
-                has_order_value[part_start + i] = true;
                 let low = if start == UNBOUNDED_PRECEDING {
                     f64::NEG_INFINITY
                 } else {
@@ -932,16 +960,31 @@ fn compute_range_window_series(
             counts.push(counts[idx] + usize::from(!value_s.get(idx)?.is_null()));
         }
         let mut result = Vec::with_capacity(n);
-        for (idx, window) in windows.iter().enumerate() {
-            let count = match window {
-                Some((left, right)) => counts[right + 1] - counts[*left],
-                None => 0,
-            };
-            result.push(if window.is_some() || has_order_value[idx] {
-                Some(count as f64)
-            } else {
-                None
-            });
+        // Each partition is sorted ascending with nulls first. A bounded
+        // offset from NULL is NULL, so the entire null peer group belongs
+        // to that frame. An unbounded side can cross the null boundary.
+        partition_starts.push(n);
+        for partition in partition_starts.windows(2) {
+            let (first, limit) = (partition[0], partition[1]);
+            let null_end = first + order_s.slice(first as i64, limit - first).null_count();
+            for (offset, window) in windows[first..limit].iter().enumerate() {
+                let bounds = if first + offset < null_end {
+                    Some((
+                        first,
+                        if end == UNBOUNDED_FOLLOWING {
+                            limit
+                        } else {
+                            null_end
+                        },
+                    ))
+                } else if start == UNBOUNDED_PRECEDING {
+                    Some((first, window.map_or(null_end, |(_, right)| right + 1)))
+                } else {
+                    window.map(|(left, right)| (left, right + 1))
+                };
+                result
+                    .push(bounds.map_or(0, |(left, right)| (counts[right] - counts[left]) as i64));
+            }
         }
         return Ok(Series::new(value_col.into(), result));
     }

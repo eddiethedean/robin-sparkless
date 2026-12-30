@@ -47,7 +47,10 @@ before relying on it for your workload.
 | Query a server over HTTP | [HTTP quickstart](docs/HTTP_API.md#start-and-query) |
 | Embed the engine in Rust | [Rust quickstart](docs/QUICKSTART.md) |
 
-## What’s new in 4.20.0
+## What’s new in 4.20
+
+The 4.20.1 candidate fixes integer overflow, narrowing casts, and remainder
+by zero in Python DataFrames. See the [changelog](CHANGELOG.md) for details.
 
 Sparkless 4.20.0 adds optional DuckDB execution for supported Spark Connect plans
 in `sparkless-server-duckdb`. Both server products default to Polars.

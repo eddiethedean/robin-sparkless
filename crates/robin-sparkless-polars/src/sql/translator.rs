@@ -2567,10 +2567,65 @@ fn record_ansi_failure(condition: Expr, message: &'static str) {
     SQL_EXPR_ANSI_FAILURES.with(|failures| failures.borrow_mut().push((condition, message)));
 }
 
+fn sql_remainder(left: Expr, right: Expr, positive: bool) -> Expr {
+    crate::column::pyspark_mod_expr(
+        left,
+        right,
+        crate::udf_context::get_thread_ansi_enabled(),
+        positive,
+    )
+}
+
+// Dynamic numeric literals have an unknown Polars dtype until planning.
+// Resolve it before unary overflow checks and anonymous-function inference.
+fn sql_unary_operand(input: Expr) -> Expr {
+    use polars::prelude::{DataType, LiteralValue};
+    use polars_plan::prelude::DynLiteralValue;
+    match &input {
+        Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Int(n))) => {
+            let dtype = if i32::try_from(*n).is_ok() {
+                DataType::Int32
+            } else {
+                DataType::Int64
+            };
+            input.cast(dtype)
+        }
+        Expr::Literal(LiteralValue::Dyn(DynLiteralValue::Float(_))) => {
+            input.cast(DataType::Float64)
+        }
+        _ => input,
+    }
+}
+
+fn check_sql_unary_overflow(input: &Expr, df: Option<&DataFrame>) -> Result<(), PolarsError> {
+    use polars::prelude::DataType;
+    if !crate::udf_context::get_thread_ansi_enabled() {
+        return Ok(());
+    }
+    let schema = df
+        .map(|df| df.lazy_frame().collect_schema())
+        .transpose()?
+        .unwrap_or_default();
+    let minimum = match input.to_field(&schema)?.dtype() {
+        DataType::Int8 => lit(i8::MIN),
+        DataType::Int16 => lit(i16::MIN),
+        DataType::Int32 => lit(i32::MIN),
+        DataType::Int64 => lit(i64::MIN),
+        _ => return Ok(()),
+    };
+    record_ansi_failure(
+        input.clone().eq(minimum),
+        "[ARITHMETIC_OVERFLOW] integer overflow",
+    );
+    Ok(())
+}
+
 fn mask_ansi_failures_since(start: usize, condition: Expr) {
     SQL_EXPR_ANSI_FAILURES.with(|failures| {
         for (failure, _) in failures.borrow_mut().iter_mut().skip(start) {
-            *failure = condition.clone().and(failure.clone());
+            *failure = condition
+                .clone()
+                .and(functions::mask_ansi_inputs(failure.clone(), &condition));
         }
     });
 }
@@ -2763,7 +2818,7 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                         );
                         record_ansi_failure(
                             left.clone().is_not_null().and(right.clone().eq(lit(0.0))),
-                            "division by zero (ANSI mode)",
+                            "[DIVIDE_BY_ZERO] division by zero (ANSI mode)",
                         );
                         return Ok(left.map_many(
                             |columns| {
@@ -2810,17 +2865,15 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                     return Ok(when(right.clone().eq(lit(0.0)))
                         .then(lit(polars::prelude::NULL).cast(polars::prelude::DataType::Float64))
                         .otherwise(left / right));
-                } else if crate::udf_context::get_thread_runtime_config().ansi_enabled
-                    && matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply)
+                } else if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply)
                     && let (Ok(left_field), Ok(right_field)) =
                         (l.to_field(&schema), r.to_field(&schema))
                     && let Some(result_type) = common_signed_integer_type(
                         left_field.dtype(), right_field.dtype()
                     )
                 {
-                    // Widen signed arithmetic, then strictly cast back to the SQL operand
-                    // type. The strict cast turns overflow into an execution error instead
-                    // of Polars' default wrapping behavior.
+                    // Widen before evaluation so Polars constant folding cannot
+                    // replace an overflowing integer expression with NULL.
                     use polars::prelude::DataType;
                     let widened = match result_type {
                         DataType::Int8 | DataType::Int16 | DataType::Int32 => Some(DataType::Int64),
@@ -2834,10 +2887,15 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                             BinaryOperator::Multiply => l.cast(result_type.clone()).cast(widened.clone()) * r.cast(result_type.clone()).cast(widened),
                             _ => unreachable!(),
                         };
+                        if !crate::udf_context::get_thread_ansi_enabled() {
+                            return Ok(value.cast_with_options(
+                                result_type, polars::chunked_array::cast::CastOptions::Overflowing,
+                            ));
+                        }
                         let narrowed = value.clone().cast(result_type.clone());
                         record_ansi_failure(
                             value.is_not_null().and(narrowed.clone().is_null()),
-                            "arithmetic overflow (ANSI mode)",
+                            "[ARITHMETIC_OVERFLOW] arithmetic overflow (ANSI mode)",
                         );
                         return Ok(narrowed);
                     }
@@ -2856,8 +2914,9 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                 BinaryOperator::Minus => Ok(l - r),
                 BinaryOperator::Multiply => Ok(l * r),
                 BinaryOperator::Divide => Ok(l / r),
+                BinaryOperator::Modulo => Ok(sql_remainder(l, r, false)),
                 _ => Err(PolarsError::InvalidOperation(
-                    format!("SQL: unsupported operator in WHERE: {:?}. Use =, <>, <, <=, >, >=, AND, OR, +, -, *, /.", op).into(),
+                    format!("SQL: unsupported operator in WHERE: {:?}. Use =, <>, <, <=, >, >=, AND, OR, +, -, *, /, %.", op).into(),
                 )),
             }
         }
@@ -2865,9 +2924,21 @@ fn sql_expr_to_polars_with_qualifiers_inner(
         SqlExpr::IsNull(expr) => Ok(sql_expr_to_polars_with_qualifiers(expr, session, df, having_agg_map, having_agg_list, relation_qualifiers)?.is_null()),
         SqlExpr::IsNotNull(expr) => Ok(sql_expr_to_polars_with_qualifiers(expr, session, df, having_agg_map, having_agg_list, relation_qualifiers)?.is_not_null()),
         SqlExpr::UnaryOp { op, expr } => {
+            // Parse the sign together with the digits before choosing a width.
+            // The magnitude of INT_MIN (or LONG_MIN) alone needs a wider type.
+            if matches!(op, spark_sql_parser::ast::UnaryOperator::Minus)
+                && let SqlExpr::Value(ValueWithSpan { value: Value::Number(text, _), .. }) = expr.as_ref()
+                && text.bytes().all(|b| b.is_ascii_digit())
+            {
+                return parse_sql_number_expr(&format!("-{text}"));
+            }
             let e = sql_expr_to_polars_with_qualifiers(expr, session, df, having_agg_map, having_agg_list, relation_qualifiers)?;
             match op {
-                spark_sql_parser::ast::UnaryOperator::Minus => Ok(-e),
+                spark_sql_parser::ast::UnaryOperator::Minus => {
+                    let operand = sql_unary_operand(e);
+                    check_sql_unary_overflow(&operand, df)?;
+                    Ok(-operand)
+                }
                 spark_sql_parser::ast::UnaryOperator::Not => Ok(e.not()),
                 spark_sql_parser::ast::UnaryOperator::BitwiseNot => {
                     let col = Column::from_expr(e, None);
@@ -3007,7 +3078,9 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                     having_agg_list,
                     relation_qualifiers,
                 )?;
-                mask_ansi_failures_since(condition_start, prior_match.clone().not());
+                let remaining = prior_match.clone().not();
+                mask_ansi_failures_since(condition_start, remaining.clone());
+                let condition_value = functions::mask_ansi_inputs(condition_value, &remaining);
                 let condition_value = if let Some(operand) = &operand_expr {
                     operand.clone().eq(condition_value)
                 } else {
@@ -3028,6 +3101,7 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                     relation_qualifiers,
                 )?;
                 mask_ansi_failures_since(result_start, selected.clone());
+                let result = functions::mask_ansi_inputs(result, &selected);
                 branches.push((selected, result));
                 prior_match = prior_match.or(condition_truth);
             }
@@ -3044,7 +3118,9 @@ fn sql_expr_to_polars_with_qualifiers_inner(
                 )?,
                 None => lit(polars::prelude::NULL),
             };
-            mask_ansi_failures_since(else_start, prior_match.not());
+            let remaining = prior_match.not();
+            mask_ansi_failures_since(else_start, remaining.clone());
+            expr = functions::mask_ansi_inputs(expr, &remaining);
             for (selected, result) in branches.into_iter().rev() {
                 expr = when(selected).then(result).otherwise(expr);
             }
@@ -3101,6 +3177,7 @@ fn sql_expr_to_polars_with_qualifiers_inner(
 
 /// Resolve SQL scalar built-ins to Polars Expr. Returns None if not a known built-in.
 fn sql_scalar_builtin_to_expr(
+    df: Option<&DataFrame>,
     func_name: &str,
     func: &Function,
     args: &[Column],
@@ -3129,7 +3206,20 @@ fn sql_scalar_builtin_to_expr(
                 args[0].pow_with(&args[1]).expr().clone()
             }
         }
-        "MOD" if args.len() == 2 => args[0].mod_pyspark(&args[1]).expr().clone(),
+        "MOD" | "PMOD" if args.len() == 2 => sql_remainder(
+            args[0].expr().clone(),
+            args[1].expr().clone(),
+            name == "PMOD",
+        ),
+        "ABS" if args.len() == 1 => {
+            let operand = sql_unary_operand(args[0].expr().clone());
+            if SQL_EXPR_TRANSLATION_DEPTH.with(|depth| depth.get() == 0) {
+                Column::from_expr(operand, None).abs().expr().clone()
+            } else {
+                check_sql_unary_overflow(&operand, df)?;
+                operand.abs()
+            }
+        }
         "REGEXP_EXTRACT" if args.len() >= 2 => {
             let pattern = sql_expr_to_string_literal(sql_function_unnamed_expr(arg_exprs, 1)?)?;
             let idx = if args.len() >= 3 {
@@ -3272,7 +3362,7 @@ fn sql_function_to_expr(
             .clone());
     }
 
-    if let Some(e) = sql_scalar_builtin_to_expr(func_name, func, &args)? {
+    if let Some(e) = sql_scalar_builtin_to_expr(df, func_name, func, &args)? {
         return Ok(e);
     }
 
@@ -4001,7 +4091,7 @@ fn projection_function_to_item(
 
     let args = sql_function_args_to_columns(func, session, df, relation_qualifiers, None, None)?;
 
-    if let Some(e) = sql_scalar_builtin_to_expr(func_name, func, &args)? {
+    if let Some(e) = sql_scalar_builtin_to_expr(df, func_name, func, &args)? {
         return Ok(ProjItem::Expr(e.alias(&alias), alias));
     }
 

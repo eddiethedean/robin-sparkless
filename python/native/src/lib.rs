@@ -423,7 +423,10 @@ fn to_py_err_msg(msg: &str) -> PyErr {
     }
     // ANSI / PySpark 4: arithmetic overflow and divide-by-zero
     if msg.contains("[ARITHMETIC_OVERFLOW]")
+        || msg.contains("[CAST_OVERFLOW]")
         || msg.contains("[DIVIDE_BY_ZERO]")
+        || msg.contains("[REMAINDER_BY_ZERO]")
+        || msg.contains("[NUMERIC_VALUE_OUT_OF_RANGE.WITH_SUGGESTION]")
         || msg.contains("divide by zero")
         || msg.contains("Division by zero")
     {
@@ -3924,6 +3927,14 @@ fn py_decimal_to_column(value: &Bound<'_, PyAny>) -> PyResult<Option<Column>> {
     Ok(Some(Column::from_expr(expression, None)))
 }
 
+// PySpark uses INT for Python integers that fit, and BIGINT otherwise.
+fn python_integer_literal(value: i64) -> Column {
+    match i32::try_from(value) {
+        Ok(small) => robin_sparkless::functions::lit_i32(small),
+        Err(_) => robin_sparkless::functions::lit_i64(value),
+    }
+}
+
 fn py_any_to_column(other: &Bound<'_, PyAny>) -> PyResult<Column> {
     if let Some(py_col) = py_any_to_py_column_ref(other) {
         return Ok(py_col.bind(other.py()).borrow().inner.clone());
@@ -3938,7 +3949,7 @@ fn py_any_to_column(other: &Bound<'_, PyAny>) -> PyResult<Column> {
         return Ok(robin_sparkless::functions::lit_bool(b));
     }
     if let Ok(i) = other.extract::<i64>() {
-        return Ok(robin_sparkless::functions::lit_i64(i));
+        return Ok(python_integer_literal(i));
     }
     if let Ok(f) = other.extract::<f64>() {
         return Ok(robin_sparkless::functions::lit_f64(f));
@@ -4837,7 +4848,7 @@ fn lit_null(dtype: &str) -> PyResult<PyColumn> {
     Ok(PyColumn { inner: c })
 }
 
-/// Polymorphic lit: dispatches to lit_i64, lit_str, lit_f64, lit_bool based on Python type.
+/// Polymorphic lit: dispatches to lit_i32, lit_i64, lit_str, lit_f64, lit_bool based on Python type.
 #[pyfunction]
 fn lit(value: &Bound<'_, PyAny>) -> PyResult<PyColumn> {
     let _py = value.py();
@@ -4856,7 +4867,7 @@ fn lit(value: &Bound<'_, PyAny>) -> PyResult<PyColumn> {
     }
     if let Ok(i) = value.extract::<i64>() {
         return Ok(PyColumn {
-            inner: robin_sparkless::functions::lit_i64(i),
+            inner: python_integer_literal(i),
         });
     }
     if let Ok(f) = value.extract::<f64>() {
@@ -5233,24 +5244,6 @@ fn when(
 
 #[pyfunction]
 fn count(col: &Bound<'_, PyAny>) -> PyResult<PyColumn> {
-    // Special-case count(lit(1)) / count(lit(constant)) so it behaves like
-    // PySpark's count(lit(1)) and counts all rows, not just the literal.
-    // When the argument is a literal PyColumn, route it through count("*")
-    // semantics (len()) instead of counting non-null values.
-    if let Ok(py_col) = col.cast::<PyColumn>() {
-        let inner = py_col.borrow().inner.clone();
-        if let Some(json_str) = inner.literal_as_json_string() {
-            if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                if json_val.is_number() || json_val.is_boolean() {
-                    let star_col = robin_sparkless::functions::col("*");
-                    return Ok(PyColumn {
-                        inner: functions::count(&star_col),
-                    });
-                }
-            }
-        }
-    }
-
     let c = coerce_to_column(col)?;
     Ok(PyColumn {
         inner: functions::count(&c),
@@ -6463,7 +6456,7 @@ fn py_type_str_to_core_data_type(s: &str) -> CoreDataType {
     let type_str = simple_string_to_type(s);
     match type_str.as_str() {
         "long" => CoreDataType::Long,
-        "int" => CoreDataType::Integer,
+        "int32" => CoreDataType::Integer,
         "short" | "smallint" => CoreDataType::Short,
         "double" => CoreDataType::Double,
         "float" => CoreDataType::Float,
